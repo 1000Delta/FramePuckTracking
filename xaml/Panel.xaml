@@ -66,8 +66,9 @@
                     </Grid>
                     <TextBlock Text="Frame Puck" VerticalAlignment="Center" FontWeight="SemiBold" FontSize="23"/>
                 </StackPanel>
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="6">
+                <StackPanel x:Name="navigation" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="6">
                     <Button x:Name="console" Content="控制台"/>
+                    <Button x:Name="pcTab" Content="配置 PC"/>
                     <Button x:Name="configurePage" Content="配置头显"/>
                 </StackPanel>
             </Grid>
@@ -84,7 +85,17 @@
                     <Button x:Name="connect" Grid.Column="1" Style="{StaticResource Primary}" IsEnabled="False" Content="连接头显" VerticalAlignment="Center"/>
                 </Grid>
             </Border>
-            <Grid>
+            <Border x:Name="prompt" Style="{StaticResource Card}" Visibility="Collapsed">
+                <StackPanel Spacing="12">
+                    <TextBlock Text="确认清理范围" Style="{StaticResource Section}"/>
+                    <TextBlock x:Name="warning" Style="{StaticResource Note}"/>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button x:Name="cancel" Content="取消"/>
+                        <Button x:Name="confirm" Content="确认清理" Foreground="#FFBAA8"/>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+            <Grid x:Name="pages">
             <StackPanel x:Name="home" Spacing="14">
                 <Border Style="{StaticResource Card}">
                     <StackPanel Spacing="14">
@@ -147,6 +158,33 @@
                     </StackPanel>
                 </Border>
             </StackPanel>
+            <StackPanel x:Name="pcPage" Spacing="14" Visibility="Collapsed">
+                <Border Style="{StaticResource Card}">
+                    <StackPanel Spacing="12">
+                        <TextBlock Text="本机环境" Style="{StaticResource Section}"/>
+                        <TextBlock x:Name="pcPuck" Style="{StaticResource Note}"/>
+                        <TextBlock x:Name="pcStatus" Style="{StaticResource Note}" LineHeight="25" IsTextSelectionEnabled="True"/>
+                        <Button x:Name="install_ssh" Content="安装系统 OpenSSH 客户端（需管理员授权）" Visibility="Collapsed"/>
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button x:Name="pc_configure" Content="配置 PC" Style="{StaticResource Primary}"/>
+                            <Button x:Name="pc_check" Content="重新检查"/>
+                            <Button x:Name="steam" Content="打开 Steam"/>
+                        </StackPanel>
+                        <TextBlock Style="{StaticResource Note}" Text="配置会保存「配置头显」中的连接选项。选用开发者配对时，会在本机准备专用密钥。"/>
+                        <TextBlock x:Name="pcResult" TextWrapping="Wrap" Foreground="#9CDCD1" IsTextSelectionEnabled="True"/>
+                    </StackPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <StackPanel Spacing="12">
+                        <TextBlock Text="清理本机" Style="{StaticResource Section}"/>
+                        <TextBlock Style="{StaticResource Note}" Text="请先断开头显。清理会重置连接、输入偏好和接收器缓存。若两端都要清理，请先清理头显，再删除本机密钥。"/>
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button x:Name="clear_pc" Content="重置本机设置"/>
+                            <Button x:Name="forget_key" Content="重置并删除配对密钥" Foreground="#FFBAA8"/>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
             <StackPanel x:Name="setupPage" Spacing="14" Visibility="Collapsed">
                 <Border Style="{StaticResource Card}">
                     <StackPanel Spacing="0">
@@ -176,6 +214,16 @@
                                 <TextBlock x:Name="log" IsTextSelectionEnabled="True" Style="{StaticResource Note}" LineHeight="23"/>
                             </ScrollViewer>
                         </Border>
+                    </StackPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <StackPanel Spacing="12">
+                        <TextBlock Text="清理头显" Style="{StaticResource Section}"/>
+                        <TextBlock Style="{StaticResource Note}" Text="断开后可使用上方连接设置单独清理。仅卸载由本应用首次安装且通过校验的 Controller Utils。"/>
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button x:Name="cleanup" Content="清理桥接"/>
+                            <Button x:Name="uninstall" Content="清理并卸载 Controller Utils" Foreground="#FFBAA8"/>
+                        </StackPanel>
                     </StackPanel>
                 </Border>
             </StackPanel>

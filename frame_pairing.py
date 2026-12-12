@@ -16,6 +16,22 @@ REGISTER_TOKEN = "900b919520e4cf601998a71eec318fec"
 CLIENT_KEY = Path.home() / ".ssh" / "frame_puck_devkit_rsa"
 
 
+def system_directory():
+    import ctypes
+    path = ctypes.create_unicode_buffer(32768)
+    length = ctypes.windll.kernel32.GetSystemDirectoryW(path, len(path))
+    if not 0 < length < len(path):
+        raise OSError("无法定位 Windows 系统目录。")
+    return Path(path.value)
+
+
+def ssh_tool(name="ssh"):
+    folder = system_directory() / "OpenSSH"
+    if not all((folder / file).is_file() for file in ("ssh.exe", "ssh-keygen.exe")):
+        raise OSError("请在「配置 PC」安装 Windows OpenSSH 客户端。")
+    return str(folder / (name + ".exe"))
+
+
 def frame_host(value):
     host = value.strip()
     try:
@@ -57,7 +73,7 @@ def ensure_key(key):
     public = key.with_name(key.name + ".pub")
     if not key.exists() and not public.exists():
         key.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["ssh-keygen", "-q", "-t", "rsa", "-b", "3072", "-N", "", "-f", str(key)],
+        subprocess.run([ssh_tool("ssh-keygen"), "-q", "-t", "rsa", "-b", "3072", "-N", "", "-f", str(key)],
                        stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=30,
                        creationflags=subprocess.CREATE_NO_WINDOW)
     if not key.is_file() or not public.is_file():
@@ -72,7 +88,7 @@ def pair_devkit(host, user, cancel, notify, key=CLIENT_KEY):
     identity = ["-i", str(key), "-o", "IdentitiesOnly=yes"]
     # A previously approved key can reconnect with the pairing screen closed.
     if key.is_file():
-        check = subprocess.run(["ssh", "-F", "none", "-T", "-o", "BatchMode=yes",
+        check = subprocess.run([ssh_tool(), "-F", "none", "-T", "-o", "BatchMode=yes",
                                 "-o", "ConnectTimeout=4", "-o", "StrictHostKeyChecking=yes",
                                 *identity, "-l", user, host, "true"], capture_output=True,
                                stdin=subprocess.DEVNULL, timeout=9, creationflags=subprocess.CREATE_NO_WINDOW)
@@ -105,7 +121,7 @@ def wait_for_sshd(host, cancel):
             cancel.wait(.5)
 
 
-def interactive_ssh(method, address, user, port, remote_port, cancel, notify, lifetime):
+def interactive_ssh(method, address, user, port, remote_port, cancel, notify, lifetime, *, cleanup=False):
     host = frame_host(address)
     if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
         raise ValueError("请输入有效的头显用户名，默认是 steamos")
@@ -114,7 +130,12 @@ def interactive_ssh(method, address, user, port, remote_port, cancel, notify, li
     if not helper.is_file():
         raise OSError("缺少 SSH 登录窗口组件，请使用完整的 Windows 一体版。")
     if method == "devkit":
-        user, identity = pair_devkit(host, user, cancel, notify)
+        if cleanup:
+            if not CLIENT_KEY.is_file():
+                raise OSError("没有本机配对密钥，请用密码或已有 SSH 配置清理头显。")
+            identity = ["-i", str(CLIENT_KEY), "-o", "IdentitiesOnly=yes"]
+        else:
+            user, identity = pair_devkit(host, user, cancel, notify)
         auth = [*identity, "-o", "PreferredAuthentications=publickey"]
     elif method == "password":
         auth = ["-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no",
@@ -122,7 +143,7 @@ def interactive_ssh(method, address, user, port, remote_port, cancel, notify, li
     else:
         raise ValueError("未知连接方式")
     notify("首次连接请核对主机指纹。" + ("请在密码窗口输入头显的开发者模式密码。" if method == "password" else "正在使用配对密钥登录。"))
-    args = ["ssh", "-F", "none", "-T", "-o", "BatchMode=no", "-o", "StrictHostKeyChecking=ask",
+    args = [ssh_tool(), "-F", "none", "-T", "-o", "BatchMode=no", "-o", "StrictHostKeyChecking=ask",
             "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=7",
             "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", *auth,
             "-R", f"127.0.0.1:{remote_port}:127.0.0.1:{port}", "-l", user, host]

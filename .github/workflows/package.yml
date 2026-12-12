@@ -19,6 +19,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check that the repository contains source files only
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          paths = subprocess.check_output(['git', 'ls-files', '-z']).decode().split('\0')
+          for name in filter(None, paths):
+              path = Path(name)
+              if path.suffix.lower() in {'.exe', '.dll', '.zip', '.whl', '.so', '.pyd', '.obj', '.lib', '.pdb'} or b'\0' in path.read_bytes():
+                  raise SystemExit(f'Keep binaries in build artifacts only: {name}')
+          PY
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -80,8 +91,12 @@ jobs:
               assert archive.extract(name) == (Path('build') / name).read_bytes()
           binary = Path('build/controller-utils-pc-puck-arm64')
           assert archive.extract(str(binary)) == binary.read_bytes()
+          assert not any(Path(name).name.lower() in {'ssh.exe', 'ssh-keygen.exe', 'libcrypto.dll'}
+                         for name in archive.toc)
           '@ | python -X utf8 -
           if ($LASTEXITCODE) { throw 'Embedded component mismatch' }
+          $test = Start-Process -FilePath .\dist\FramePuckTracking.exe -ArgumentList '--check-ssh' -WindowStyle Hidden -Wait -PassThru
+          if ($test.ExitCode) { throw 'System SSH failed to start from packaged EXE' }
           $hash = (Get-FileHash dist/FramePuckTracking.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  FramePuckTracking.exe" | Set-Content dist/FramePuckTracking.exe.sha256 -Encoding ascii
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

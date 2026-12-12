@@ -1,3 +1,4 @@
+param([switch]$StageOnly)
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath $PSScriptRoot
 $initialPythonPath = $env:PYTHONPATH
@@ -22,6 +23,7 @@ constexpr auto receiverLayout = LR"XAML($receiver)XAML";
     }
     python -m PyInstaller -y --log-level WARN --distpath build/xaml-dist FramePuckTracking.spec
     if ($LASTEXITCODE) { throw 'Desktop build failed' }
+    if ($StageOnly) { return }
     $dest = Join-Path $PSScriptRoot 'dist/FramePuckTracking.exe'
     $stage = Join-Path $PSScriptRoot 'dist/FramePuckTracking.next.exe'
     Copy-Item -LiteralPath 'build/xaml-dist/FramePuckTracking.exe' -Destination $stage -Force

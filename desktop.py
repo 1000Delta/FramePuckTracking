@@ -4,14 +4,15 @@ import os
 import queue
 import sys
 import time
-from pathlib import Path
+import threading
 
 from desktop_backend import ControllerWorker, FrameConnection
 from input_route import InputLease, receiver, shortcut_id
 from native_route import NativeRoute
+import pc_setup
 
 
-CONFIG = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "FramePuckTracking" / "connection.json"
+CONFIG = pc_setup.CONNECTION
 METHODS = {"devkit": "开发者模式主机配对", "password": "输入密码连接", "ssh": "已有 SSH 配置"}
 GENERIC = "通用手柄（Steam Input）"
 NATIVE = "原生 Steam Controller"
@@ -31,6 +32,8 @@ def load_connection():
 
 
 def device_text(message):
+    if "SDL3.dll was not found" in message:
+        return "未找到 Steam 的 SDL3，请打开「配置 PC」检查。"
     if "No matching Puck" in message:
         return "未检测到 Puck，请将接收器插入 PC。"
     if "no controller is sending" in message:
@@ -74,7 +77,58 @@ class Window:
         except (OSError, ValueError):
             native = False
         self.input_method = NATIVE if native else GENERIC
+        self.pending = None
+        self.revision = 0
+        self.pc_busy = False
+        self.ssh_missing = False
+        self.pc_status = "正在检查本机环境…"
+        self.pc_result = ""
         self.worker.start()
+        self.pc_task("pc_check")
+
+    def pc_task(self, action, settings=None):
+        self.pc_busy = True
+        self.pc_result = "正在安装 Windows OpenSSH 客户端，请确认管理员授权…" if action == "install_ssh" else "正在处理…"
+
+        def work():
+            cleared = False
+            try:
+                if action == "install_ssh":
+                    result = pc_setup.install_ssh()
+                elif action == "pc_configure":
+                    result = pc_setup.configure_pc(settings)
+                elif action in ("clear_pc", "forget_key"):
+                    result = pc_setup.clear_pc(action == "forget_key")
+                    cleared = True
+                else:
+                    result = "检查完成。"
+            except Exception as error:
+                result = f"操作失败 · {error}"
+            try:
+                status = pc_setup.inspect_pc()
+            except Exception as error:
+                status = f"本机检查失败 · {error}"
+            self.events.put(("pc_done", (status, result, cleared, pc_setup.ssh_missing())))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def maintenance_available(self):
+        return not (self.pc_busy or self.link or self.native or self.lease or self.reconnect)
+
+    def confirmation(self):
+        if not self.pending:
+            return ""
+        action = self.pending["action"]
+        if action in ("clear_pc", "forget_key"):
+            extra = ("同时删除本应用的 SSH 配对密钥。请先清理头显，之后需重新配对。"
+                     if action == "forget_key" else "保留本机配对密钥。")
+            return "将删除本机连接、输入偏好和接收器登记缓存。" + extra + "Steam 库和通用 SSH 设置保持不变。"
+        target = self.pending["target"]
+        if self.pending["method"] == "ssh":
+            target = self.pending["profile"] + " " + self.pending["address"]
+        extra = ("同时尝试卸载由本应用首次安装的 Controller Utils，期间会重启 Steam 和 SteamVR。"
+                 if action == "uninstall" else "保留 Controller Utils 和校准数据。")
+        return f"将连接 {target.strip()}，移除专用程序和残留会话，恢复本应用记录的临时设备权限。" + extra
 
     def record(self, text):
         self.log.append(time.strftime("%H:%M:%S  ") + text[:800])
@@ -94,6 +148,8 @@ class Window:
             "ready": "追踪服务和控制接口可用。" if self.skipped else "检查通过，追踪服务和控制接口可用。",
             "offline": "已断开，下次连接将重新检查。"
         }[phase]
+        if phase == "checking" and self.link and self.link.operation != "connect":
+            message = "正在清理头显，请查看执行记录…"
         self.setup_status = message
         if phase in ("install", "access", "blocked", "password"):
             self.open_setup = True
@@ -158,10 +214,14 @@ class Window:
         opening, self.open_setup = self.open_setup, False
         busy = self.phase in ("working", "checking", "starting", "login")
         return dict(sc=self.sc, sf=self.sf, phase=self.phase, busy=busy,
+                    pcStatus=self.pc_status, pcResult=self.pc_result, pcBusy=self.pc_busy,
+                    sshMissing=self.ssh_missing,
+                    maintenance=self.maintenance_available(), revision=self.revision, confirm=self.confirmation(),
                     profile=self.profile, address=self.address, method=self.method,
                     target=self.target, user=self.login, mode=self.mode,
-                    native=self.input_method == NATIVE, picker=not locked,
-                    connect=self.port is not None and not (self.link and self.link.cancel.is_set()),
+                    native=self.input_method == NATIVE, picker=not locked and not self.pc_busy,
+                    connect=self.port is not None and not self.pending and not (self.link and self.link.cancel.is_set())
+                            and (not self.pc_busy or self.link is not None),
                     settings=self.settings, feedback=self.feedback, route=self.route_message or "当前：PC",
                     route_pc=can_route and self.route not in ("pc", "returning"),
                     route_frame=can_route and self.mode == "auto" and not locked and self.lease is None,
@@ -174,11 +234,42 @@ class Window:
 
     def dispatch(self, request):
         action = request.get("action")
-        if action == "connect" and self.port and not self.link:
+        if self.pending:
+            if action == "cancel":
+                self.pending = None
+                return
+            if action != "confirm" or not self.maintenance_available():
+                return
+            request, self.pending = self.pending, None
+            action = request["action"]
+            if action in ("clear_pc", "forget_key"):
+                self.pc_task(action)
+                return
+        elif action in ("clear_pc", "forget_key", "cleanup", "uninstall"):
+            if self.maintenance_available():
+                self.pending = request.copy()
+            return
+        if action == "pc_check" and not self.pc_busy:
+            self.pc_task(action)
+        elif action == "install_ssh" and self.ssh_missing and self.maintenance_available():
+            self.pc_task(action)
+        elif action == "steam":
+            try:
+                pc_setup.steam_sdl()
+                os.startfile("steam://open/games")
+            except OSError:
+                os.startfile("https://store.steampowered.com/about/")
+        elif action in ("connect", "cleanup", "uninstall", "pc_configure") and self.maintenance_available():
+            if action != "pc_configure" and not self.port:
+                self.setup_status = "本机桥接端口不可用，请重启应用。"
+                return
             self.method = request["method"]
             self.profile, self.address = request["profile"], request["address"]
             self.target, self.login = request["target"], request["user"]
-            self.toggle()
+            if action == "pc_configure":
+                self.pc_task(action, {k: request[k].strip() for k in ("method", "profile", "address", "target", "user")})
+            else:
+                self.toggle(action)
         elif action == "disconnect" and self.link:
             self.toggle()
         elif action in ("configure", "check", "skip", "authorize"):
@@ -319,7 +410,7 @@ class Window:
             label["preparing"] = "正在连接原生 SC…"
         self.route_message = label.get(state, "")
 
-    def toggle(self):
+    def toggle(self, operation="connect"):
         if self.link:
             self.stop_route()
             self.control_state = None
@@ -329,13 +420,26 @@ class Window:
         self.skipped = False
         self.setup_state("login")
         self.link = FrameConnection(self.events, self.profile.strip(), self.address.strip(), self.port,
-                                    self.method, self.target.strip(), self.login.strip() or "steamos")
+                                    self.method, self.target.strip(), self.login.strip() or "steamos", operation=operation)
         self.link.start()
 
     def refresh(self):
         while not self.events.empty():
             key, value = self.events.get_nowait()
-            if key == "sc":
+            if key == "pc_done":
+                self.pc_busy = False
+                self.pc_status, self.pc_result, cleared, self.ssh_missing = value
+                if cleared:
+                    self.profile, self.address, self.method, self.target, self.login = load_connection()
+                    self.revision += 1
+                    self.input_method = GENERIC
+                    self.mode = "auto"
+                    self.change_mode()
+                    self.log.clear()
+                    self.feedback = ""
+                    self.sf = "未连接"
+                    self.setup_status = "连接头显后自动检查组件和设备权限。"
+            elif key == "sc":
                 self.sc = device_text(value)
             elif key == "port":
                 self.port = value
@@ -352,18 +456,15 @@ class Window:
 
                 self.settings = "正在读取头显设置…"
                 try:
-                    CONFIG.parent.mkdir(parents=True, exist_ok=True)
-                    temporary = CONFIG.with_suffix(".tmp")
-                    temporary.write_text(json.dumps({"profile": self.link.profile, "address": self.link.address,
-                                                     "method": self.link.method, "user": self.link.user,
-                                                     "target": self.link.target}),
-                                         encoding="utf-8")
-                    temporary.replace(CONFIG)
+                    pc_setup.save_connection(CONFIG, dict(profile=self.link.profile, address=self.link.address,
+                                                          method=self.link.method, user=self.link.user,
+                                                          target=self.link.target))
                 except OSError:
                     self.sf = self.sf + "（连接配置保存失败）"
             elif key == "control" and self.link and not self.link.cancel.is_set():
                 self.control_reply(*value)
             elif key == "disconnected":
+                cleaning = self.link.operation != "connect" and not self.link.cancel.is_set()
                 self.setup_state("offline")
                 self.link = None
                 self.route = self.route_ack = None
@@ -375,12 +476,16 @@ class Window:
                 self.feedback = ""
 
                 self.sf = "未连接"
+                if cleaning:
+                    self.setup_status = "清理未完成，请查看执行记录。" if value else "头显桥接已清理。各项处理结果见执行记录。"
+                    self.open_setup = True
                 if value:
                     reason = connection_error(value)
                     if self.method == "password" and "Permission denied (" in value:
                         reason = "密码登录失败，请检查头显用户名和开发者模式密码。"
                     self.sf = "已断开 · " + reason
-                    self.setup_status = "连接或启动失败，请查看执行记录。"
+                    if not cleaning:
+                        self.setup_status = "连接或启动失败，请查看执行记录。"
                     self.record(reason)
                     self.open_setup = True
         if self.reconnect and self.port and not self.link and not self.closing:
@@ -394,13 +499,20 @@ class Window:
             self.link.cancel.set()
         self.worker.stop_requested.set()
         self.stop_route()
-        while self.link or self.worker.is_alive() or self.native:
+        while self.link or self.worker.is_alive() or self.native or self.pc_busy:
             self.refresh()
             time.sleep(.05)
 
 
 
 def main():
+    if sys.argv[1:] == ["--check-ssh"]:
+        # Exercise the inherited DLL search path from inside the frozen EXE.
+        try:
+            pc_setup.verify_clients()
+        except Exception:
+            sys.exit(1)
+        return
     from xaml_host import run
     if getattr(sys, "frozen", False) and (game := shortcut_id()):
         receiver(game)

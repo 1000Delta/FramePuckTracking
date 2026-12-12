@@ -14,7 +14,7 @@ from pathlib import Path
 
 from bridge import ControllerSession, PORT, pick_collection, query, serve_controller, setting_report
 from windows_hid import Puck, SdlHid, steam_sdl
-from frame_pairing import interactive_ssh
+from frame_pairing import interactive_ssh, ssh_tool
 from input_route import map_gamepad
 
 
@@ -136,7 +136,7 @@ class ControllerWorker(threading.Thread):
 def ssh_args(profile, address, port):
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", profile):
         raise ValueError("请填写有效的 SSH 别名或 user@host")
-    args = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+    args = [ssh_tool(), "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
             "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=7",
             "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
     if address:
@@ -146,7 +146,7 @@ def ssh_args(profile, address, port):
         except ValueError:
             raise ValueError("地址覆盖请填写头显的 IPv4 或 IPv6 地址") from None
         # Resolve the enrolled identity before overriding its network address.
-        config = subprocess.run(["ssh", "-G", profile], capture_output=True,
+        config = subprocess.run([args[0], "-G", profile], capture_output=True,
                                 timeout=5, creationflags=subprocess.CREATE_NO_WINDOW, check=True)
         fields = dict(line.split(" ", 1) for line in config.stdout.decode(errors="replace").splitlines()
                       if " " in line)
@@ -186,11 +186,21 @@ cleanup() {
     rm -f "$stage/puck_camera_runtime.py" "$stage/frame_camera_worker.py" "$stage/frame_palm_bootstrap.py"
     rm -f "$stage/setup_frame.py" "$stage/bootstrap.py"
     rmdir "$stage"
+    rmdir "$dir" 2>/dev/null || true
 }
 trap cleanup EXIT
 head -c "$1" > "$stage/bundle"
 tar -xzf "$stage/bundle" -C "$stage"
 echo SF_CHECK
+if [ "$2" = cleanup ] || [ "$2" = uninstall ]; then
+    if systemctl --user is-active --quiet "$unit"; then
+        echo "桥接服务仍在运行，请先断开会话或重连后正常断开。" >&2
+        exit 1
+    fi
+    python3 -IBu "$stage/setup_frame.py" "$2"
+    echo SF_CLEANED
+    exit 0
+fi
 python3 -IBu "$stage/setup_frame.py"
 echo SF_START
 # The exclusive reverse forward belongs to this connection. A surviving unit
@@ -233,10 +243,13 @@ exit 1
 
 
 class FrameConnection(threading.Thread):
-    def __init__(self, events, profile, address, port, method="ssh", target="", user="steamos"):
+    def __init__(self, events, profile, address, port, method="ssh", target="", user="steamos", operation="connect"):
         super().__init__(daemon=True)
         self.events = events
         self.profile, self.address, self.port = profile, address, port
+        if operation not in ("connect", "cleanup", "uninstall"):
+            raise ValueError("未知的头显操作")
+        self.operation = operation
         self.method, self.target, self.user = method, target, user
         self.cancel = threading.Event()
         self.commands = queue.Queue()
@@ -255,10 +268,10 @@ class FrameConnection(threading.Thread):
                 auth_lifetime = tempfile.TemporaryDirectory(prefix="frame-puck-auth-")
                 args, env, self.user = interactive_ssh(
                     self.method, self.target, self.user, self.port, PORT, self.cancel,
-                    lambda msg: self.events.put(("auth", msg)), auth_lifetime.name)
+                    lambda msg: self.events.put(("auth", msg)), auth_lifetime.name, cleanup=self.operation != "connect")
             transport = args.copy()
             payload = frame_payload()
-            args += ["bash -c " + shlex.quote(REMOTE) + " frame-puck " + str(len(payload))]
+            args += ["bash -c " + shlex.quote(REMOTE) + " frame-puck " + str(len(payload)) + " " + self.operation]
             if self.cancel.is_set():
                 return
             helper_dir = env["PATH"].split(os.pathsep, 1)[0] if env else None
@@ -296,8 +309,10 @@ class FrameConnection(threading.Thread):
                     line = lines.get_nowait()
                     if line == "SF_CHECK" and phase == "login":
                         phase = "checking"
-                        deadline = time.monotonic() + 45
+                        deadline = time.monotonic() + (45 if self.operation == "connect" else 900)
                         self.events.put(("setup", phase))
+                    elif line == "SF_CLEANED" and phase == "checking" and self.operation != "connect":
+                        phase = "cleaned"
                     elif line.startswith("SF_WAIT ") and phase == "checking":
                         phase = line.split()[-1]
                         if phase not in ("install", "access", "blocked"):
@@ -308,7 +323,7 @@ class FrameConnection(threading.Thread):
                         phase = "password"
                         deadline = None
                         self.events.put(("setup", phase))
-                    elif line == "SF_START" and phase == "checking":
+                    elif line == "SF_START" and phase == "checking" and self.operation == "connect":
                         phase = "starting"
                         deadline = time.monotonic() + 45
                         self.events.put(("setup", phase))
@@ -328,6 +343,10 @@ class FrameConnection(threading.Thread):
                         if not ready:
                             self.events.put(("log", line))
                 if process.poll() is not None:
+                    if reader.is_alive() or not lines.empty():
+                        continue
+                    if phase == "cleaned" and process.returncode == 0:
+                        detail = ""
                     break
                 if send_errors:
                     raise OSError(str(send_errors[0]))

@@ -20,6 +20,7 @@ struct ControlPanel {
     FrameworkElement root{nullptr};
     std::deque<hstring> actions;
     hstring phase, last;
+    double revision = 0;
     bool updating = false, initialized = false, receiver = false;
     const wchar_t* methods[3] = {L"devkit", L"password", L"ssh"};
     const wchar_t* modes[3] = {L"auto", L"on", L"off"};
@@ -37,11 +38,12 @@ struct ControlPanel {
         auto block = find<TextBlock>(name);
         if (block.Text() != value) block.Text(value);
     }
-    void page(bool setup) {
-        show(L"home", !setup);
+    void page(bool setup, bool pc = false) {
+        show(L"home", !setup && !pc);
+        show(L"pcPage", pc);
         show(L"setupPage", setup);
-        for (auto name : {L"console", L"configurePage"}) {
-            bool selected = (wcscmp(name, L"configurePage") == 0) == setup;
+        for (auto name : {L"console", L"configurePage", L"pcTab"}) {
+            bool selected = wcscmp(name, pc ? L"pcTab" : setup ? L"configurePage" : L"console") == 0;
             find<Button>(name).Background(Media::SolidColorBrush(
                 selected ? Windows::UI::Color{255,36,75,78} : Windows::UI::Color{0,0,0,0}));
         }
@@ -56,7 +58,8 @@ struct ControlPanel {
     }
     void enqueue(hstring const& name) {
         JsonObject request;
-        if (name == L"connect" && phase == L"offline") {
+        if ((name == L"connect" || name == L"pc_configure" || name == L"cleanup" || name == L"uninstall")
+            && phase == L"offline") {
             auto index = find<ComboBox>(L"method").SelectedIndex();
             if (index < 0) return;
             request.SetNamedValue(L"method", JsonValue::CreateStringValue(methods[index]));
@@ -95,10 +98,12 @@ struct ControlPanel {
         }
         page(false);
         find<Button>(L"console").Click([this](auto&&, auto&&){ page(false); });
+        find<Button>(L"pcTab").Click([this](auto&&, auto&&){ page(false, true); enqueue(L"pc_check"); });
         find<Button>(L"configurePage").Click([this](auto&&, auto&&){ page(true); });
         for (auto name : {L"connect", L"configure", L"skip", L"check", L"route_pc", L"route_frame",
                           L"tracking", L"acquire", L"recenter", L"brightness_down", L"brightness_up",
-                          L"smoothing_down", L"smoothing_up"}) {
+                          L"steam", L"pc_configure", L"pc_check", L"install_ssh", L"clear_pc", L"forget_key",
+                          L"cleanup", L"uninstall", L"confirm", L"cancel", L"smoothing_down", L"smoothing_up"}) {
             find<Button>(name).Click([this,name](auto&&, auto&&){
                 if (!initialized) return;
                 if (wcscmp(name, L"connect") == 0 && phase != L"offline") enqueue(L"disconnect");
@@ -142,7 +147,20 @@ struct ControlPanel {
             updating = false;
             return;
         }
-        if (!initialized) {
+        auto confirm = state.GetNamedString(L"confirm");
+        show(L"prompt", !confirm.empty());
+        show(L"pages", confirm.empty());
+        show(L"navigation", confirm.empty());
+        text(L"warning", confirm);
+        text(L"pcPuck", state.GetNamedString(L"sc"));
+        text(L"pcStatus", state.GetNamedString(L"pcStatus"));
+        text(L"pcResult", state.GetNamedString(L"pcResult"));
+        find<Button>(L"pc_check").IsEnabled(!state.GetNamedBoolean(L"pcBusy"));
+        show(L"install_ssh", state.GetNamedBoolean(L"sshMissing"));
+        for (auto name : {L"pc_configure", L"install_ssh", L"clear_pc", L"forget_key", L"cleanup", L"uninstall"})
+            find<Button>(name).IsEnabled(state.GetNamedBoolean(L"maintenance"));
+        if (!initialized || revision != state.GetNamedNumber(L"revision")) {
+            revision = state.GetNamedNumber(L"revision");
             for (auto field : {L"profile", L"address", L"user", L"target"})
                 find<TextBox>(field).Text(state.GetNamedString(field));
             for (int i=0; i<3; ++i)

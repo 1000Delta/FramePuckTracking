@@ -1,6 +1,16 @@
 __pycache__/
 build/
 dist/
+*.exe
+*.dll
+*.pyd
+*.so
+*.lib
+*.obj
+*.pdb
+*.zip
+*.whl
+*.pyc
 *.pfx
 *.cer
 *.key

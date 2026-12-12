@@ -1,8 +1,10 @@
 """Preflight and explicitly requested repairs, run as the SSH user before startup."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import runpy
 import signal
 import shutil
@@ -13,6 +15,7 @@ import tempfile
 
 
 BASE = Path.home() / ".local/share/controller-utils"
+STATE = BASE.parent / "frame-puck-tracking"
 VERSION = "0.4.2"
 DEVICES = (("/dev/uhid", os.O_RDWR), ("/dev/uinput", os.O_WRONLY))
 
@@ -83,10 +86,34 @@ def authorize():
     print("通过  sudo 授权")
 
 
-def install():
+def write_receipt(path, data):
+    STATE.mkdir(exist_ok=True, parents=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=STATE, delete=False) as output:
+        json.dump(data, output)
+    os.replace(output.name, path)
+
+
+def app_digest():
+    return hashlib.sha256((BASE / "app/controller-utils").read_bytes()).hexdigest()
+
+
+def install(uninstall=False):
     # Use the bundled upstream verifier, pinned release and the matching OS channel.
+    receipt = STATE / "installed.json"
+    fresh = not any(os.path.lexists(BASE / name) for name in ("app", "controller-utils", "native-driver"))
+    if uninstall:
+        if not receipt.is_file() or not (BASE / "app/controller-utils").is_file():
+            print("保留  未找到本应用首次安装 Controller Utils 的记录。")
+            return
+        installed = json.loads(receipt.read_bytes())
+        binary = BASE / "app/controller-utils"
+        if (binary.is_symlink() or binary.parent.is_symlink() or installed["digest"] != app_digest()
+                or installed["file"] != [binary.stat().st_ino, binary.stat().st_mtime_ns]):
+            raise RuntimeError("Controller Utils 已更改，已保留现有安装。")
+        channel = installed["channel"]
     bootstrap = runpy.run_path(str(Path(__file__).with_name("bootstrap.py")))
-    channel = bootstrap["frame_channel"]()
+    if not uninstall:
+        channel = bootstrap["frame_channel"]()
     if channel not in ("stable", "beta") or bootstrap["frame_setting"]("tracked-variant") != "vr":
         raise RuntimeError("自动安装支持 Steam Frame 的 Stable 和 Beta 分支。其他分支请使用上游交互安装器。")
     with tempfile.TemporaryDirectory(prefix="frame-puck-install-") as temp:
@@ -97,16 +124,78 @@ def install():
         manifest = bootstrap["fetch_manifest"](work, key, channel, "v" + VERSION)
         archive = bootstrap["fetch_bundle"](work, manifest)
         package = bootstrap["unpack_package"](work, manifest, archive)
-        print("通过  发布签名与安装包校验。准备安装，Steam 和 SteamVR 将重启。")
+        print("通过  发布签名与安装包校验。Steam 和 SteamVR 将重启。")
         authorize()
         # Keep the same parent for sudo's non-TTY timestamp during the signed installer.
         installer = package / "install.py"
         previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        original = sys.argv
         try:
+            sys.argv = [str(installer)] + (["--uninstall"] if uninstall else [])
             runpy.run_path(str(installer))["main"]()
         finally:
+            sys.argv = original
             signal.signal(signal.SIGHUP, previous)
-        print("完成  Controller Utils 安装")
+        if uninstall:
+            receipt.unlink(missing_ok=True)
+            print("完成  已通过上游卸载器移除 Controller Utils，保留校准数据。")
+        else:
+            if fresh:
+                info = (BASE / "app/controller-utils").stat()
+                write_receipt(receipt, {"digest": app_digest(), "channel": channel,
+                                        "file": [info.st_ino, info.st_mtime_ns]})
+            print("完成  Controller Utils 安装")
+
+
+def device_stamp(path):
+    info = path.stat()
+    return [Path("/proc/sys/kernel/random/boot_id").read_text().strip(), info.st_dev, info.st_ino]
+
+
+def acl(path):
+    return subprocess.check_output(["getfacl", "-cnEp", str(path)], text=True, timeout=8).strip()
+
+
+def acl_entry(text, prefix):
+    return next((line[len(prefix):] for line in text.splitlines() if line.startswith(prefix)), None)
+
+
+def restore_devices():
+    authorized = False
+    for name, _ in DEVICES:
+        path = Path(name)
+        receipt = STATE / (path.name + ".json")
+        if not receipt.is_file():
+            continue
+        saved = json.loads(receipt.read_bytes())
+        if not path.exists() or path.is_symlink() or not path.is_char_device() or device_stamp(path) != saved["device"]:
+            print(f"跳过  {name} 已重建，旧授权已失效。")
+            receipt.unlink()
+            continue
+        current = acl(path)
+        if current == saved["before"]:
+            receipt.unlink()
+            continue
+        if current != saved["after"]:
+            raise RuntimeError(f"{name} 权限在授权后有其他变更，请重启头显以释放临时权限。")
+        if not authorized:
+            authorize()
+            authorized = True
+        prefix = f"user:{os.getuid()}:"
+        old = acl_entry(saved["before"], prefix)
+        mask = acl_entry(saved["before"], "mask::")
+        if any(value and not re.fullmatch(r"[r-][w-][x-]", value) for value in (old, mask)):
+            raise RuntimeError("设备权限记录无效。")
+        args = ["-m", prefix + old] if old else ["-x", prefix[:-1]]
+        if mask:
+            args += ["-m", "mask::" + mask]
+        else:
+            args += ["-x", "mask::"]
+        subprocess.run(["sudo", "-n", "setfacl", "-n", *args, name], check=True, timeout=15)
+        if acl(path) != saved["before"]:
+            raise RuntimeError(f"{name} 权限恢复校验失败。")
+        receipt.unlink()
+        print(f"完成  已恢复 {name} 原权限")
 
 
 def repair_devices(devices):
@@ -117,12 +206,44 @@ def repair_devices(devices):
             subprocess.run(["udevadm", "settle", "--timeout=5"], check=True, timeout=8)
         if path.is_symlink() or not path.is_char_device():
             raise RuntimeError(f"{name} 不是预期的字符设备。")
-        if not shutil.which("setfacl"):
-            raise RuntimeError("头显缺少 setfacl，无法设置临时设备权限。")
+        if not all(shutil.which(tool) for tool in ("getfacl", "setfacl")):
+            raise RuntimeError("头显缺少 ACL 工具，可跳过并在原生模式使用单次授权。")
+        before = acl(path)
+        stamp = device_stamp(path)
         access = "rw" if name == "/dev/uhid" else "w"
         subprocess.run(["sudo", "-n", "setfacl", "-m", f"u:{os.getuid()}:{access}", name],
                        check=True, timeout=15)
+        write_receipt(STATE / (path.name + ".json"),
+                      {"device": stamp, "before": before, "after": acl(path)})
         print(f"完成  已为当前用户设置 {name} 临时权限")
+
+
+def clean_frame(remove_app=False):
+    if platform.machine() != "aarch64" or os.geteuid() == 0:
+        raise RuntimeError("请以普通用户连接 ARM64 Steam Frame。")
+    print("正在清理 Frame Puck 桥接配置…")
+    restore_devices()
+    binary = BASE / "app/controller-utils-pc-puck"
+    if binary.is_file():
+        if binary.is_symlink() or binary.parent.is_symlink() or b"frame-puck-control-v1-" not in binary.read_bytes():
+            raise RuntimeError("无法确认专用程序的来源，已保留该文件。")
+        binary.unlink()
+        print("完成  已移除 Controller Utils 的 PC Puck 专用副本。")
+    stage = Path(__file__).resolve().parent
+    allowed = {"bundle", "run-frame.sh", "controller-utils-pc-puck-arm64", "control_client.py",
+               "native_hid.py", "puck_camera_runtime.py", "frame_camera_worker.py",
+               "frame_palm_bootstrap.py", "setup_frame.py", "bootstrap.py"}
+    for directory in STATE.glob("session.??????"):
+        if directory.is_symlink() or not directory.is_dir() or directory.resolve() == stage:
+            continue
+        files = list(directory.iterdir())
+        if all(p.name in allowed and p.is_file() and not p.is_symlink() for p in files):
+            for path in files:
+                path.unlink()
+            directory.rmdir()
+    if remove_app:
+        install(uninstall=True)
+    print("完成  已清理头显桥接。无记录的旧版临时授权可通过重启头显释放。")
 
 
 def main():
@@ -155,4 +276,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        if sys.argv[1:] in (["cleanup"], ["uninstall"]):
+            clean_frame(sys.argv[1] == "uninstall")
+        else:
+            main()
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError, tarfile.TarError) as error:
+        sys.exit(f"头显操作失败  {error}")
