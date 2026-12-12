@@ -56,9 +56,32 @@ struct ControlPanel {
         show(L"address", index == 2);
         show(L"target", index != 2);
     }
+    const wchar_t* choices[8] = {L"pc_links", L"pc_cache", L"pc_prefs", L"pc_key",
+                                 L"sf_bridge", L"sf_acl", L"sf_app", L"sf_pair"};
+    bool choosingPC = false;
+
+    bool selected(const wchar_t* name) {
+        auto box = find<CheckBox>(name);
+        auto value = box.IsChecked();
+        return box.IsEnabled() && value && value.Value();
+    }
+
     void enqueue(hstring const& name) {
         JsonObject request;
-        if ((name == L"connect" || name == L"pc_configure" || name == L"cleanup" || name == L"uninstall")
+        if (name == L"clear_pc" || name == L"cleanup") {
+            choosingPC = name == L"clear_pc";
+            show(L"pcOptions", choosingPC);
+            show(L"sfOptions", !choosingPC);
+            find<CheckBox>(L"sf_pair").IsEnabled(find<ComboBox>(L"method").SelectedIndex() == 0);
+            for (int i=0; i<8; ++i) find<CheckBox>(choices[i]).IsChecked(i == 0 || i == 1 || i == 4);
+            find<Button>(L"confirm").IsEnabled(true);
+        }
+        if (name == L"confirm") {
+            for (int i=0; i<8; ++i)
+                if ((i < 4) == choosingPC && selected(choices[i]))
+                    request.SetNamedValue(choices[i], JsonValue::CreateBooleanValue(true));
+        }
+        if ((name == L"connect" || name == L"pc_configure" || name == L"cleanup")
             && phase == L"offline") {
             auto index = find<ComboBox>(L"method").SelectedIndex();
             if (index < 0) return;
@@ -102,14 +125,23 @@ struct ControlPanel {
         find<Button>(L"configurePage").Click([this](auto&&, auto&&){ page(true); });
         for (auto name : {L"connect", L"configure", L"skip", L"check", L"route_pc", L"route_frame",
                           L"tracking", L"acquire", L"recenter", L"brightness_down", L"brightness_up",
-                          L"steam", L"pc_configure", L"pc_check", L"install_ssh", L"clear_pc", L"forget_key",
-                          L"cleanup", L"uninstall", L"confirm", L"cancel", L"smoothing_down", L"smoothing_up"}) {
+                          L"steam", L"pc_configure", L"pc_check", L"install_ssh", L"clear_pc",
+                          L"cleanup", L"confirm", L"cancel", L"smoothing_down", L"smoothing_up"}) {
             find<Button>(name).Click([this,name](auto&&, auto&&){
                 if (!initialized) return;
                 if (wcscmp(name, L"connect") == 0 && phase != L"offline") enqueue(L"disconnect");
                 else if (wcscmp(name, L"configure") == 0 && phase == L"password") enqueue(L"authorize");
                 else enqueue(name);
             });
+        }
+        auto changed = [this](auto&&,auto&&) {
+            bool any = false;
+            for (int i=0; i<8; ++i) if ((i < 4) == choosingPC && selected(choices[i])) any = true;
+            find<Button>(L"confirm").IsEnabled(any);
+        };
+        for (auto name : choices) {
+            find<CheckBox>(name).Checked(changed);
+            find<CheckBox>(name).Unchecked(changed);
         }
         for (auto item : {L"开发者模式主机配对", L"输入密码连接", L"已有 SSH 配置"})
             find<ComboBox>(L"method").Items().Append(box_value(hstring(item)));
@@ -157,7 +189,7 @@ struct ControlPanel {
         text(L"pcResult", state.GetNamedString(L"pcResult"));
         find<Button>(L"pc_check").IsEnabled(!state.GetNamedBoolean(L"pcBusy"));
         show(L"install_ssh", state.GetNamedBoolean(L"sshMissing"));
-        for (auto name : {L"pc_configure", L"install_ssh", L"clear_pc", L"forget_key", L"cleanup", L"uninstall"})
+        for (auto name : {L"pc_configure", L"install_ssh", L"clear_pc", L"cleanup"})
             find<Button>(name).IsEnabled(state.GetNamedBoolean(L"maintenance"));
         if (!initialized || revision != state.GetNamedNumber(L"revision")) {
             revision = state.GetNamedNumber(L"revision");

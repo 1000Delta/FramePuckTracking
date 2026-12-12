@@ -97,9 +97,9 @@ class Window:
                     result = pc_setup.install_ssh()
                 elif action == "pc_configure":
                     result = pc_setup.configure_pc(settings)
-                elif action in ("clear_pc", "forget_key"):
-                    result = pc_setup.clear_pc(action == "forget_key")
-                    cleared = True
+                elif action == "clear_pc":
+                    result = pc_setup.clear_pc(settings)
+                    cleared = "pc_prefs" in settings
                 else:
                     result = "检查完成。"
             except Exception as error:
@@ -119,16 +119,12 @@ class Window:
         if not self.pending:
             return ""
         action = self.pending["action"]
-        if action in ("clear_pc", "forget_key"):
-            extra = ("同时删除本应用的 SSH 配对密钥。请先清理头显，之后需重新配对。"
-                     if action == "forget_key" else "保留本机配对密钥。")
-            return "将删除本机连接、输入偏好和接收器登记缓存。" + extra + "Steam 库和通用 SSH 设置保持不变。"
+        if action == "clear_pc":
+            return "当前电脑 · 仅清理勾选的项目。"
         target = self.pending["target"]
         if self.pending["method"] == "ssh":
             target = self.pending["profile"] + " " + self.pending["address"]
-        extra = ("同时尝试卸载由本应用首次安装的 Controller Utils，期间会重启 Steam 和 SteamVR。"
-                 if action == "uninstall" else "保留 Controller Utils 和校准数据。")
-        return f"将连接 {target.strip()}，移除专用程序和残留会话，恢复本应用记录的临时设备权限。" + extra
+        return f"头显 {target.strip()} · 将单独连接并只清理勾选的项目。"
 
     def record(self, text):
         self.log.append(time.strftime("%H:%M:%S  ") + text[:800])
@@ -240,12 +236,17 @@ class Window:
                 return
             if action != "confirm" or not self.maintenance_available():
                 return
-            request, self.pending = self.pending, None
-            action = request["action"]
-            if action in ("clear_pc", "forget_key"):
-                self.pc_task(action)
+            action = self.pending["action"]
+            allowed = pc_setup.PC_CHOICES if action == "clear_pc" else FrameConnection.CHOICES
+            choices = {name for name in allowed if request.get(name) is True}
+            if not choices:
                 return
-        elif action in ("clear_pc", "forget_key", "cleanup", "uninstall"):
+            request, self.pending = self.pending, None
+            if action == "clear_pc":
+                self.pc_task(action, choices)
+                return
+            request["choices"] = choices
+        elif action in ("clear_pc", "cleanup"):
             if self.maintenance_available():
                 self.pending = request.copy()
             return
@@ -259,7 +260,7 @@ class Window:
                 os.startfile("steam://open/games")
             except OSError:
                 os.startfile("https://store.steampowered.com/about/")
-        elif action in ("connect", "cleanup", "uninstall", "pc_configure") and self.maintenance_available():
+        elif action in ("connect", "cleanup", "pc_configure") and self.maintenance_available():
             if action != "pc_configure" and not self.port:
                 self.setup_status = "本机桥接端口不可用，请重启应用。"
                 return
@@ -269,7 +270,7 @@ class Window:
             if action == "pc_configure":
                 self.pc_task(action, {k: request[k].strip() for k in ("method", "profile", "address", "target", "user")})
             else:
-                self.toggle(action)
+                self.toggle(action, request.get("choices"))
         elif action == "disconnect" and self.link:
             self.toggle()
         elif action in ("configure", "check", "skip", "authorize"):
@@ -410,7 +411,7 @@ class Window:
             label["preparing"] = "正在连接原生 SC…"
         self.route_message = label.get(state, "")
 
-    def toggle(self, operation="connect"):
+    def toggle(self, operation="connect", choices=None):
         if self.link:
             self.stop_route()
             self.control_state = None
@@ -420,7 +421,7 @@ class Window:
         self.skipped = False
         self.setup_state("login")
         self.link = FrameConnection(self.events, self.profile.strip(), self.address.strip(), self.port,
-                                    self.method, self.target.strip(), self.login.strip() or "steamos", operation=operation)
+                                    self.method, self.target.strip(), self.login.strip() or "steamos", operation=operation, choices=choices)
         self.link.start()
 
     def refresh(self):
@@ -477,7 +478,7 @@ class Window:
 
                 self.sf = "未连接"
                 if cleaning:
-                    self.setup_status = "清理未完成，请查看执行记录。" if value else "头显桥接已清理。各项处理结果见执行记录。"
+                    self.setup_status = "清理未完成，请查看执行记录。" if value else "所选项目处理完毕。各项处理结果见执行记录。"
                     self.open_setup = True
                 if value:
                     reason = connection_error(value)

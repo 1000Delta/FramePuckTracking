@@ -14,7 +14,7 @@ from pathlib import Path
 
 from bridge import ControllerSession, PORT, pick_collection, query, serve_controller, setting_report
 from windows_hid import Puck, SdlHid, steam_sdl
-from frame_pairing import interactive_ssh, ssh_tool
+from frame_pairing import interactive_ssh, pairing_digest, ssh_tool
 from input_route import map_gamepad
 
 
@@ -192,12 +192,13 @@ trap cleanup EXIT
 head -c "$1" > "$stage/bundle"
 tar -xzf "$stage/bundle" -C "$stage"
 echo SF_CHECK
-if [ "$2" = cleanup ] || [ "$2" = uninstall ]; then
+if [ "$2" = cleanup ]; then
     if systemctl --user is-active --quiet "$unit"; then
         echo "桥接服务仍在运行，请先断开会话或重连后正常断开。" >&2
         exit 1
     fi
-    python3 -IBu "$stage/setup_frame.py" "$2"
+    shift
+    python3 -IBu "$stage/setup_frame.py" "$@"
     echo SF_CLEANED
     exit 0
 fi
@@ -243,12 +244,19 @@ exit 1
 
 
 class FrameConnection(threading.Thread):
-    def __init__(self, events, profile, address, port, method="ssh", target="", user="steamos", operation="connect"):
+    CHOICES = {"sf_bridge", "sf_acl", "sf_app", "sf_pair"}
+
+    def __init__(self, events, profile, address, port, method="ssh", target="", user="steamos",
+                 operation="connect", choices=None):
         super().__init__(daemon=True)
         self.events = events
         self.profile, self.address, self.port = profile, address, port
-        if operation not in ("connect", "cleanup", "uninstall"):
+        if operation not in ("connect", "cleanup"):
             raise ValueError("未知的头显操作")
+        self.choices = set(choices or ())
+        if (not self.choices <= self.CHOICES or (operation == "cleanup") != bool(self.choices)
+                or ("sf_pair" in self.choices and method != "devkit")):
+            raise ValueError("无效的清理范围或连接方式")
         self.operation = operation
         self.method, self.target, self.user = method, target, user
         self.cancel = threading.Event()
@@ -271,7 +279,11 @@ class FrameConnection(threading.Thread):
                     lambda msg: self.events.put(("auth", msg)), auth_lifetime.name, cleanup=self.operation != "connect")
             transport = args.copy()
             payload = frame_payload()
-            args += ["bash -c " + shlex.quote(REMOTE) + " frame-puck " + str(len(payload)) + " " + self.operation]
+            options = sorted(self.choices)
+            if "sf_pair" in self.choices:
+                options.append(pairing_digest())
+            args += ["bash -c " + shlex.quote(REMOTE) + " frame-puck " +
+                     shlex.join([str(len(payload)), self.operation, *options])]
             if self.cancel.is_set():
                 return
             helper_dir = env["PATH"].split(os.pathsep, 1)[0] if env else None

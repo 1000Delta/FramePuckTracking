@@ -218,11 +218,35 @@ def repair_devices(devices):
         print(f"完成  已为当前用户设置 {name} 临时权限")
 
 
-def clean_frame(remove_app=False):
-    if platform.machine() != "aarch64" or os.geteuid() == 0:
-        raise RuntimeError("请以普通用户连接 ARM64 Steam Frame。")
+def revoke_pairing(digest):
+    # Match only the exact RSA key and machine label registered by this app.
+    path = Path.home() / ".ssh/authorized_keys"
+    manual = "无法确认专用授权。请在头显开发者设置中撤销此主机。"
+    if (not re.fullmatch(r"[0-9a-f]{64}", digest) or path.is_symlink() or path.parent.is_symlink()
+            or not path.is_file() or path.stat().st_uid != os.getuid() or path.stat().st_nlink != 1):
+        raise RuntimeError(manual)
+    original = path.read_bytes()
+    lines = original.splitlines(keepends=True)
+    matches = [line for line in lines
+               if re.fullmatch(rb"ssh-rsa [A-Za-z0-9+/]+=* FramePuck@[A-Za-z0-9_.-]{1,40}", line.strip())
+               and hashlib.sha256(line.strip()).hexdigest() == digest]
+    if len(matches) != 1:
+        raise RuntimeError(manual)
+    lines.remove(matches[0])
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+        output.write(b"".join(lines))
+    temp = Path(output.name)
+    try:
+        if path.is_symlink() or path.read_bytes() != original:
+            raise RuntimeError(manual)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+    print("完成  已撤销本机专用公钥，保留其他主机的授权。")
+
+
+def clean_bridge():
     print("正在清理 Frame Puck 桥接配置…")
-    restore_devices()
     binary = BASE / "app/controller-utils-pc-puck"
     if binary.is_file():
         if binary.is_symlink() or binary.parent.is_symlink() or b"frame-puck-control-v1-" not in binary.read_bytes():
@@ -241,9 +265,29 @@ def clean_frame(remove_app=False):
             for path in files:
                 path.unlink()
             directory.rmdir()
-    if remove_app:
+    print("完成  已清理头显桥接程序和残留会话。")
+
+
+def clean_frame(options):
+    if platform.machine() != "aarch64" or os.geteuid() == 0:
+        raise RuntimeError("请以普通用户连接 ARM64 Steam Frame。")
+    choices = set(options)
+    if "sf_pair" in choices:
+        digest = options[-1]
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("无法验证待撤销的专用公钥。")
+        choices.remove(digest)
+    if not choices or not choices <= {"sf_bridge", "sf_acl", "sf_app", "sf_pair"}:
+        raise ValueError("请确认清理范围。")
+    if "sf_acl" in choices:
+        restore_devices()
+        print("完成  设备权限记录已检查。无记录的旧版临时授权可通过重启释放。")
+    if "sf_bridge" in choices:
+        clean_bridge()
+    if "sf_app" in choices:
         install(uninstall=True)
-    print("完成  已清理头显桥接。无记录的旧版临时授权可通过重启头显释放。")
+    if "sf_pair" in choices:
+        revoke_pairing(digest)
 
 
 def main():
@@ -277,8 +321,8 @@ def main():
 
 if __name__ == "__main__":
     try:
-        if sys.argv[1:] in (["cleanup"], ["uninstall"]):
-            clean_frame(sys.argv[1] == "uninstall")
+        if sys.argv[1:2] == ["cleanup"]:
+            clean_frame(sys.argv[2:])
         else:
             main()
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError, tarfile.TarError) as error:

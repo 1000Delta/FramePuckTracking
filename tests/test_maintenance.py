@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -71,9 +72,51 @@ class MaintenanceTests(unittest.TestCase):
         keep = [self.root / "known_hosts", self.root / "shortcuts.vdf", pc_setup.CLIENT_KEY]
         for path in [*keep, pc_setup.PREFERENCE, pc_setup.SHORTCUT]:
             path.touch()
-        pc_setup.clear_pc()
+        pc_setup.clear_pc({'pc_cache', 'pc_prefs'})
         self.assertTrue(all(path.exists() for path in keep))
         self.assertFalse(any(path.exists() for path in (pc_setup.PREFERENCE, pc_setup.CONNECTION, pc_setup.SHORTCUT)))
+
+    def test_default_pc_cleanup_preserves_preferences_and_keys(self):
+        keep = [pc_setup.CONNECTION, pc_setup.PREFERENCE, pc_setup.CLIENT_KEY]
+        for path in [*keep, pc_setup.SHORTCUT]:
+            path.touch()
+        with patch.object(pc_setup, "clear_links", return_value=0):
+            pc_setup.clear_pc({"pc_links", "pc_cache"})
+        self.assertFalse(pc_setup.SHORTCUT.exists())
+        self.assertTrue(all(path.exists() for path in keep))
+        with self.assertRaises(ValueError):
+            pc_setup.clear_pc(set())
+
+    def test_frame_default_cleanup_skips_acl_install_and_pairing(self):
+        with patch.object(frame.platform, "machine", return_value="aarch64"), \
+                patch.object(frame.os, "geteuid", return_value=1000, create=True), \
+                patch.object(frame, "clean_bridge") as bridge, patch.object(frame, "restore_devices") as acl, \
+                patch.object(frame, "install") as install, patch.object(frame, "revoke_pairing") as revoke:
+            frame.clean_frame(["sf_bridge"])
+            bridge.assert_called_once()
+            acl.assert_not_called()
+            install.assert_not_called()
+            revoke.assert_not_called()
+
+    def test_revoke_requires_exact_machine_label_and_key(self):
+        keys = self.root / ".ssh/authorized_keys"
+        keys.parent.mkdir()
+        exact = b"ssh-rsa QUJD FramePuck@PC"
+        keep = b"ssh-rsa RUZH FramePuck@PC\nssh-rsa QUJD Other\n"
+        keys.write_bytes(keep + exact + b"\n")
+        with patch.object(Path, "home", return_value=self.root), \
+                patch.object(frame.os, "getuid", return_value=keys.stat().st_uid, create=True):
+            with self.assertRaises(RuntimeError):
+                frame.revoke_pairing(hashlib.sha256(b"ssh-rsa QUJD Other").hexdigest())
+            self.assertIn(exact, keys.read_bytes())
+            frame.revoke_pairing(hashlib.sha256(exact).hexdigest())
+            self.assertEqual(keys.read_bytes(), keep)
+
+    def test_invalid_frame_choices_cannot_start_cleanup(self):
+        for choices in (set(), {"sf_pair"}, {"sf_bridge", "unsupported"}):
+            with self.assertRaises(ValueError):
+                desktop_backend.FrameConnection(queue.Queue(), "frame", "", 12345,
+                                                operation="cleanup", choices=choices)
 
     def test_mismatched_key_never_deleted(self):
         pc_setup.CLIENT_KEY.touch()
@@ -81,7 +124,7 @@ class MaintenanceTests(unittest.TestCase):
         with patch.object(pc_setup, "ssh_tool", return_value="mock"), \
                 patch.object(pc_setup.subprocess, "run", return_value=Mock(stdout=b"ssh-rsa DIFFERENT")):
             with self.assertRaisesRegex(OSError, "不匹配"):
-                pc_setup.clear_pc(True)
+                pc_setup.clear_pc({'pc_key'})
         self.assertTrue(pc_setup.CLIENT_KEY.exists())
 
     def test_cancel_or_active_session_prevents_cleanup(self):
@@ -102,7 +145,7 @@ class MaintenanceTests(unittest.TestCase):
     def test_cleanup_requires_success_marker_and_clean_exit(self):
         for output, code, success in (("SF_CLEANED", 0, True), ("SF_CLEANED", 1, False), ("failed", 0, False)):
             events = queue.Queue()
-            conn = desktop_backend.FrameConnection(events, "frame", "", 12345, operation="cleanup")
+            conn = desktop_backend.FrameConnection(events, "frame", "", 12345, operation="cleanup", choices={"sf_bridge"})
             script = f"import sys; sys.stdin.buffer.read(1); print('SF_CHECK'); print('{output}'); sys.exit({code})"
             with patch.object(desktop_backend, "ssh_args", return_value=[sys.executable, "-c", script]), \
                     patch.object(desktop_backend, "frame_payload", return_value=b"x"):
@@ -128,7 +171,7 @@ class MaintenanceTests(unittest.TestCase):
         with patch.object(frame.platform, "machine", return_value="aarch64"), \
                 patch.object(frame.os, "geteuid", return_value=1000, create=True), \
                 patch.object(frame.runpy, "run_path") as run:
-            frame.clean_frame(True)
+            frame.clean_frame(["sf_bridge", "sf_app"])
             run.assert_not_called()
         self.assertTrue(original.exists() and (other / "mine").exists())
         self.assertFalse(binary.exists() or stale.exists())

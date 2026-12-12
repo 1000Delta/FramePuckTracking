@@ -12,7 +12,9 @@ Windows 交付 **FramePuckTracking.exe**，一个 x64 桌面程序。Win32 窗�
 
 ### GitHub 构建与下载
 
-项目在 [1000Delta/FramePuckTracking](https://github.com/1000Delta/FramePuckTracking)。推送到 main、推送 v 开头的标签、发起拉取请求或在 Actions 手动运行 [Package Windows desktop](https://github.com/1000Delta/FramePuckTracking/actions/workflows/package.yml) 即可构建。
+项目在 [1000Delta/FramePuckTracking](https://github.com/1000Delta/FramePuckTracking)。
+
+日常验证在本机运行 `pwsh -File .\verify-local.ps1`。脚本依次运行回归测试、在 `build/xaml-dist/` 生成测试版、核对嵌入组件、从 EXE 启动系统 SSH 自检并输出 SHA-256。现有 `dist/` 程序保持不变。完成本地验证后，推送 `v*` 版本标签或正式发布 GitHub Release 才会触发 [Package Windows desktop](https://github.com/1000Delta/FramePuckTracking/actions/workflows/package.yml)。普通分支推送和 PR 不会构建。
 
 1. Linux ARM64 作业检出 Controller Utils v0.4.2，校验固定提交，应用项目补丁并编译。核对 ELF 的 AArch64 标记后，把可执行文件、配套相机脚本、安装包验证器和 OpenVR 许可交给 Windows 作业。
 2. Windows x64 作业运行回归测试，使用 MSVC 编译 XAML 界面，调用 PyInstaller 生成 EXE。再逐字节核对内嵌的界面 DLL、授权程序与 ARM64 二进制，确认没有捆绑 OpenSSH 程序和同名加密库，再从打包后的 EXE 调用系统 SSH 和临时密钥生成测试，最后计算 SHA-256。
@@ -31,12 +33,22 @@ Windows 交付 **FramePuckTracking.exe**，一个 x64 桌面程序。Win32 窗�
 
 ## 清理两端配置
 
-先将手柄切回 PC，断开头显。两端都要清理时按下列顺序操作，避免提前删除登录凭据。各操作都先显示确认页，可取消。
+断开头显后，进入 **配置 PC → 选择本机清理项** 或 **配置头显 → 选择头显清理项**。逐项勾选，点「确认清理」后才执行。每次打开选择页都会恢复安全默认值。两端都要解除配对时，先撤销头显授权，再删除 PC 私钥。
 
-1. **配置头显 → 清理桥接**。用当前表单单独建立 SSH 会话，开发者配对方式只用已有密钥。若桥接服务仍在运行，先解决占用。清理仅处理已识别的专用副本、仅包含已知文件的旧会话目录，以及本应用记录的设备权限。执行记录显示每项处理结果。该会话不启动追踪。
-2. 权限记录保存在 `~/.local/share/frame-puck-tracking/`。恢复时核对启动 ID、设备号、inode 和授权后的 ACL，按需请求 sudo，恢复后再次核对。设备已重建时丢弃失效记录。权限被其他程序改动时停止恢复。旧版没有记录的临时授权可通过重启头显释放。
-3. 如需同时卸载，改选 **清理并卸载 Controller Utils**。仅当存在本应用首次安装的 `installed.json` 记录，主程序哈希、inode 和修改时间一致时，才下载并验证匹配的上游安装包，运行其卸载流程。操作可能再次要求 sudo，并重启头显 Steam 和 SteamVR。保留校准数据。无记录、原有或已更换的版本会保留。
-4. **配置 PC → 重置本机设置** 删除连接、输入偏好和接收器登记缓存。要同时移除专用配对密钥，可选「重置并删除配对密钥」。删除私钥前校验公私钥是否匹配。另在头显撤销对应主机授权，按需在 Steam 库移除快捷方式。保留 `known_hosts`、通用 SSH 配置、Windows 共享组件与 Steam 客户端。
+| 位置 | 默认选中 | 需主动勾选 |
+|---|---|---|
+| PC | 当前用户桌面与开始菜单中直接指向当前 EXE、无参数的快捷方式，Steam 输入接收器登记缓存 | 重置连接与输入偏好，删除专用配对密钥 |
+| Steam Frame | 专用桥接程序、临时服务残留的会话文件 | 恢复临时设备权限，卸载本应用首次安装的 Controller Utils，撤销此电脑的专用配对授权 |
+
+保留 Windows OpenSSH、Steam、用户在 Steam 库中添加的非 Steam 游戏、通用 SSH 配置、头显系统依赖和校准数据。Steam 库条目可在 Steam 中单独移除。
+
+### 清理实现与保护范围
+
+1. PC 只检查当前用户桌面和开始菜单 Programs 根目录下的普通 `.lnk`。删除专用密钥前会校验公私钥匹配。重置偏好、删除快捷方式、接收器缓存和删除密钥均可单独选择。
+2. 头显清理使用独立 SSH 会话。桥接服务仍在运行时会停止清理。开发者模式只用已有配对密钥登录。清理专用副本时检查桥接标识，残留会话目录只能包含已知文件。执行记录逐项显示结果，清理会话不启动追踪。
+3. 勾选恢复权限后读取 `~/.local/share/frame-puck-tracking/` 内的授权记录。核对启动 ID、设备号、inode 和当前 ACL，再按需请求 sudo，恢复后复检。设备已重建时丢弃失效记录。权限被其他程序改动时停止恢复。旧版没有记录的临时授权可通过重启头显释放。
+4. 卸载 Controller Utils 需要本应用首次安装的 `installed.json` 记录。主程序哈希、inode 和修改时间匹配后，才下载并验证对应的上游包并调用卸载器。操作可能要求 sudo，会重启头显 Steam 和 SteamVR。无记录、原有或已更换的版本会保留。
+5. 撤销头显授权仅限开发者配对方式。PC 核对密钥对后传递公钥与主机标签的摘要。头显仅移除当前用户 `authorized_keys` 中唯一匹配的 `FramePuck@主机名` 记录。遇到系统托管、名称变更或不能唯一匹配时，保留原文件并提示在头显开发者设置中撤销。
 
 ## 连接与配置 Steam Frame（2026-12-13 更新）
 
@@ -153,8 +165,8 @@ tail -100 ~/.local/share/Steam/logs/controller.txt | grep -Ei 'via USB|HWID|cont
 |---|---|---|
 | Windows 用户配置 | `%LOCALAPPDATA%\FramePuckTracking\` 下的 `connection.json` 保存连接选项，`input-device.json` 保存手柄类型，`steam-receiver.json` 可保存已登记的快捷方式信息。 | 仅恢复默认手柄类型时，退出软件并移除 `input-device.json`；可保留头显连接资料。 |
 | 主机配对与 Steam 快捷方式 | 选择开发者配对时使用 `~/.ssh/frame_puck_devkit_rsa` 及公钥，在头显批准主机。通用模式用到用户在 Steam 库添加的非 Steam 快捷方式。 | 日常切回 PC 可保留配对和快捷方式。永久停用时可从 Steam 库移除该快捷方式；要撤销主机访问，在头显撤销对应授权，并确认密钥无其他用途后处理本机副本。 |
-| Frame 用户文件及服务 | 每次连接上传至 `~/.local/share/frame-puck-tracking/session.*`，由临时用户服务 `frame-puck-live.service` 运行。启动脚本检查 Controller Utils v0.4.2，再按内容更新并排安装的 `~/.local/share/controller-utils/app/controller-utils-pc-puck`。 | 从 Win App 断开后检查服务和端口。清理脚本按服务运行实例标识停止本轮服务并移除本轮暂存文件。专用二进制可供下次连接复用；选择「清理桥接」时仅移除该副本，保留原版 `controller-utils` 和 `optical` 资源。 |
-| Controller Utils 安装或修复 | 仅在用户点击安装并授权后，由上游安装器写入应用、相机校准、用户服务配置、SteamVR 驱动注册和所需的 udev、系统更新保留规则。 | 上游安装器在头显用户目录保存旧文件，路径见执行记录。可通过「清理并卸载 Controller Utils」调用上游卸载流程，前提是本应用的安装记录与现有文件一致。 |
+| Frame 用户文件及服务 | 每次连接上传至 `~/.local/share/frame-puck-tracking/session.*`，由临时用户服务 `frame-puck-live.service` 运行。启动脚本检查 Controller Utils v0.4.2，再按内容更新并排安装的 `~/.local/share/controller-utils/app/controller-utils-pc-puck`。 | 从 Win App 断开后检查服务和端口。清理脚本按服务运行实例标识停止本轮服务并移除本轮暂存文件。专用二进制可供下次连接复用；选择清理专用桥接程序时仅移除该副本，保留原版 `controller-utils` 和 `optical` 资源。 |
+| Controller Utils 安装或修复 | 仅在用户点击安装并授权后，由上游安装器写入应用、相机校准、用户服务配置、SteamVR 驱动注册和所需的 udev、系统更新保留规则。 | 上游安装器在头显用户目录保存旧文件，路径见执行记录。可通过「卸载本应用首次安装的 Controller Utils」调用上游卸载流程，前提是本应用的安装记录与现有文件一致。 |
 | 配置页的设备授权 | 仅对检测失败的设备按需加载内核模块，使用 `setfacl` 向当前 UID 授予 `/dev/uhid` 读写权限、`/dev/uinput` 写权限。该用户的其他程序也可使用这些权限。 | 切回 PC 时释放游戏设备。临时 ACL 仍可供重连使用，重启头显或设备节点重建后失效。 |
 | 原生模式的单次授权 | 跳过配置且当前用户不可写时，sudo 打开 `/dev/uhid` 文件描述符 3，随后 `setpriv` 切回 SSH 用户并启用 `--no-new-privs`，再运行 Python。 | 原生助手正常退出发出 UHID_DESTROY，异常退出时最后一个描述符关闭也会注销设备。 |
 | 异常中断 | 旧 SSH 尚在时可能占用回环端口。正常断开与直接切回 PC 的清理范围不同。 | 先退出持有端口的本轮应用或连接，再查 `ss` 和用户服务。确认本轮已无人使用而服务仍在时，可执行 `systemctl --user stop frame-puck-live.service`。清理暂存文件前核对具体会话目录。 |
@@ -168,6 +180,7 @@ tail -100 ~/.local/share/Steam/logs/controller.txt | grep -Ei 'via USB|HWID|cont
 | 原生控制台、配置页与接收器 | `xaml/Panel.xaml`、`xaml/Receiver.xaml`、`xaml/Panel.h`、`xaml/Host.cpp` 和 `xaml_host.py`。在 PowerShell 7 运行 `build-windows.ps1` 生成桌面单文件版。 |
 | Windows 两端状态同步、设备类型偏好、返回确认 | `desktop.py` 的 `Window.control_reply`、`sync_route`、`stop_route` |
 | 登录配对、部署、主 SSH、Puck 采样与选槽 | `frame_pairing.py`、`desktop_backend.py`、`windows_hid.py`、`bridge.py` |
+| PC 依赖检查、清理与头显操作 | `pc_setup.py`、`frame/setup_frame.py`、`tests/test_maintenance.py` |
 | PC 快捷方式、前台 XInput、共享内存、控件映射 | `input_route.py` 的 `InputLease`、`receiver`、`map_gamepad` |
 | 原生中继与 Frame UHID | `native_route.py` 的 `NativeRoute`、`relay`；`frame/native_probe.py` 随正式版部署为 `native_hid.py`。项目根目录的同名 `native_probe.py` 供独立实验使用。 |
 | 头显面板、状态机、通用手柄、主通道 | `frame/input-route.patch`、`frame/input_route.cpp`、`frame/desktop_control.cpp`、`frame/control_client.py`、`frame/remote_hid.cpp` |

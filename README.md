@@ -25,9 +25,14 @@ Steam Controller (2026) 的 Puck 留在 Windows PC 上，Steam Input 照常从 P
 
 ## 清理配置
 
-断开后先在 **配置头显** 选「清理桥接」，用当前登录方式移除专用副本、残留会话，并按记录恢复临时设备权限。如要同时卸载由本应用首次安装的 Controller Utils，请改选「清理并卸载 Controller Utils」。卸载会检查安装记录和程序文件，保留原有安装及校准数据。
+断开头显后，进入 **配置 PC → 选择本机清理项** 或 **配置头显 → 选择头显清理项**。逐项勾选，点「确认清理」后才执行。每次打开选择页都会恢复安全默认值。两端都要解除配对时，先撤销头显授权，再删除 PC 私钥。
 
-最后在 **配置 PC** 重置本机设置，按需选择同时删除专用配对密钥。系统 OpenSSH、Steam 库、通用 SSH 设置均保留。彻底停用时还需在头显撤销主机授权，按需从 Steam 库移除非 Steam 快捷方式。
+| 位置 | 默认选中 | 需主动勾选 |
+|---|---|---|
+| PC | 当前用户桌面与开始菜单中直接指向当前 EXE、无参数的快捷方式，Steam 输入接收器登记缓存 | 重置连接与输入偏好，删除专用配对密钥 |
+| Steam Frame | 专用桥接程序、临时服务残留的会话文件 | 恢复临时设备权限，卸载本应用首次安装的 Controller Utils，撤销此电脑的专用配对授权 |
+
+保留 Windows OpenSSH、Steam、用户在 Steam 库中添加的非 Steam 游戏、通用 SSH 配置、头显系统依赖和校准数据。Steam 库条目可在 Steam 中单独移除。
 
 ## 在 PC 和 Frame 之间切换手柄输入
 
@@ -46,7 +51,7 @@ Steam Controller (2026) 的 Puck 留在 Windows PC 上，Steam Input 照常从 P
 
 ### Windows 构建与 GitHub Releases
 
-在 [GitHub Actions](https://github.com/1000Delta/FramePuckTracking/actions/workflows/package.yml) 选择 **Package Windows desktop → Run workflow**。推送到 main、推送 `v*` 标签和拉取请求也会触发构建。Linux ARM64 作业先从固定上游提交编译头显组件，Windows x64 作业再测试并打包。下载 **FramePuckTracking-windows-x64**，解压后用 `Get-FileHash .\FramePuckTracking.exe` 核对同目录的 SHA-256 校验文件。
+日常验证在本机运行 `pwsh -File .\verify-local.ps1`。脚本依次运行回归测试、在 `build/xaml-dist/` 生成测试版、核对嵌入组件、从 EXE 启动系统 SSH 自检并输出 SHA-256。现有 `dist/` 程序保持不变。完成本地验证后，推送 `v*` 版本标签或正式发布 GitHub Release 才会触发 [Package Windows desktop](https://github.com/1000Delta/FramePuckTracking/actions/workflows/package.yml)。普通分支推送和 PR 不会构建。Linux ARM64 作业先从固定上游提交编译头显组件，Windows x64 作业再测试并打包。下载 **FramePuckTracking-windows-x64**，解压后用 `Get-FileHash .\FramePuckTracking.exe` 核对同目录的 SHA-256 校验文件。
 
 准备 Visual Studio 2022 的 C++ 桌面工具、Windows SDK 10.0.19041 或更新版本、PowerShell 7、x64 Python 和 PyInstaller。先把头显构建结果放到 `build/controller-utils-pc-puck-arm64`，保留 `build/controller-utils-v0.4.2` 下的相机脚本、安装包验证脚本和许可文件。关闭旧版后，在项目目录执行 `pwsh -File .\build-windows.ps1`。脚本编译 C++/WinRT 界面，再将 XAML、桥接和头显组件打包到 `dist/FramePuckTracking.exe`。
 

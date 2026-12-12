@@ -1,3 +1,4 @@
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -84,6 +85,22 @@ def ensure_key(key):
     return fields[1]
 
 
+def pairing_label():
+    return "FramePuck@" + re.sub(r"[^A-Za-z0-9_.-]", "-", socket.gethostname())[:40]
+
+
+def pairing_digest():
+    if not CLIENT_KEY.is_file() or CLIENT_KEY.is_symlink():
+        raise OSError("必须使用已配对的专用密钥才能撤销头显授权。")
+    result = subprocess.run([ssh_tool("ssh-keygen"), "-y", "-P", "", "-f", str(CLIENT_KEY)],
+                            stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=8,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    fields = result.stdout.split()[:2]
+    if len(fields) != 2 or fields[0] != b"ssh-rsa" or fields != CLIENT_KEY.with_suffix(".pub").read_bytes().split()[:2]:
+        raise OSError("无法验证本机专用密钥。")
+    return hashlib.sha256(b" ".join(fields + [pairing_label().encode("ascii")])).hexdigest()
+
+
 def pair_devkit(host, user, cancel, notify, key=CLIENT_KEY):
     identity = ["-i", str(key), "-o", "IdentitiesOnly=yes"]
     # A previously approved key can reconnect with the pairing screen closed.
@@ -101,8 +118,7 @@ def pair_devkit(host, user, cancel, notify, key=CLIENT_KEY):
     if not isinstance(login, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", login):
         raise ValueError("头显返回了无效的 SSH 用户名")
     public = ensure_key(key)
-    computer = re.sub(r"[^A-Za-z0-9_.-]", "-", socket.gethostname())[:40]
-    label = "FramePuck@" + computer
+    label = pairing_label()
     notify(f"请在头显「设置 → 开发者 → 配对新主机」批准 {label}。")
     devkit_request(host, "/register", f"ssh-rsa {public} {label} {REGISTER_TOKEN}\n".encode("ascii"), cancel)
     wait_for_sshd(host, cancel)

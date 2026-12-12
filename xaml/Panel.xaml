@@ -89,6 +89,20 @@
                 <StackPanel Spacing="12">
                     <TextBlock Text="确认清理范围" Style="{StaticResource Section}"/>
                     <TextBlock x:Name="warning" Style="{StaticResource Note}"/>
+                    <StackPanel x:Name="pcOptions" Spacing="4">
+                        <CheckBox x:Name="pc_links" Content="当前 EXE 的桌面和开始菜单快捷方式"/>
+                        <CheckBox x:Name="pc_cache" Content="Steam 输入接收器的登记缓存"/>
+                        <CheckBox x:Name="pc_prefs" Content="重置头显连接资料和输入偏好"/>
+                        <CheckBox x:Name="pc_key" Content="删除本机专用配对密钥（下次需要重新配对）"/>
+                        <TextBlock Style="{StaticResource Note}" Text="保留 Windows OpenSSH、Steam 和用户添加的库条目。要同时撤销头显授权，请先清理头显。"/>
+                    </StackPanel>
+                    <StackPanel x:Name="sfOptions" Spacing="4">
+                        <CheckBox x:Name="sf_bridge" Content="专用桥接程序和临时服务的残留文件"/>
+                        <CheckBox x:Name="sf_acl" Content="恢复本应用修改的临时设备权限"/>
+                        <CheckBox x:Name="sf_app" Content="卸载本应用首次安装的 Controller Utils"/>
+                        <CheckBox x:Name="sf_pair" Content="撤销此电脑的专用配对授权（仅开发者配对）"/>
+                        <TextBlock Style="{StaticResource Note}" Text="卸载会重启 Steam 和 SteamVR。保留原有安装、校准和系统依赖。撤销授权后需重新配对。"/>
+                    </StackPanel>
                     <StackPanel Orientation="Horizontal" Spacing="8">
                         <Button x:Name="cancel" Content="取消"/>
                         <Button x:Name="confirm" Content="确认清理" Foreground="#FFBAA8"/>
@@ -177,11 +191,8 @@
                 <Border Style="{StaticResource Card}">
                     <StackPanel Spacing="12">
                         <TextBlock Text="清理本机" Style="{StaticResource Section}"/>
-                        <TextBlock Style="{StaticResource Note}" Text="请先断开头显。清理会重置连接、输入偏好和接收器缓存。若两端都要清理，请先清理头显，再删除本机密钥。"/>
-                        <StackPanel Orientation="Horizontal" Spacing="8">
-                            <Button x:Name="clear_pc" Content="重置本机设置"/>
-                            <Button x:Name="forget_key" Content="重置并删除配对密钥" Foreground="#FFBAA8"/>
-                        </StackPanel>
+                        <TextBlock Style="{StaticResource Note}" Text="断开后可选择清理项目。默认保留配对密钥、连接资料、输入偏好和系统依赖。"/>
+                        <Button x:Name="clear_pc" Content="选择本机清理项"/>
                     </StackPanel>
                 </Border>
             </StackPanel>
@@ -219,11 +230,8 @@
                 <Border Style="{StaticResource Card}">
                     <StackPanel Spacing="12">
                         <TextBlock Text="清理头显" Style="{StaticResource Section}"/>
-                        <TextBlock Style="{StaticResource Note}" Text="断开后可使用上方连接设置单独清理。仅卸载由本应用首次安装且通过校验的 Controller Utils。"/>
-                        <StackPanel Orientation="Horizontal" Spacing="8">
-                            <Button x:Name="cleanup" Content="清理桥接"/>
-                            <Button x:Name="uninstall" Content="清理并卸载 Controller Utils" Foreground="#FFBAA8"/>
-                        </StackPanel>
+                        <TextBlock Style="{StaticResource Note}" Text="断开后使用上方连接设置清理。默认保留配对授权、设备权限和 Controller Utils。"/>
+                        <Button x:Name="cleanup" Content="选择头显清理项"/>
                     </StackPanel>
                 </Border>
             </StackPanel>

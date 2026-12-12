@@ -125,10 +125,54 @@ def configure_pc(settings):
     return "本机设置已保存。请在「配置头显」连接并检查 Steam Frame。"
 
 
-def clear_pc(forget_key=False):
-    # Keep third-party settings, Steam shortcuts and the user's general SSH files.
-    files = [CONNECTION, PREFERENCE, SHORTCUT]
-    if forget_key:
+PC_CHOICES = {"pc_cache", "pc_links", "pc_prefs", "pc_key"}
+
+
+def clear_links():
+    if not getattr(sys, "frozen", False):
+        return 0
+    system = system_directory()
+    # Only shortcuts launching this exact EXE without extra arguments.
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$shell = New-Object -ComObject WScript.Shell
+$count = 0
+foreach ($folder in 'DesktopDirectory','Programs') {
+    $root = [Environment]::GetFolderPath($folder)
+    if (-not $root -or -not (Test-Path -LiteralPath $root)) { continue }
+    foreach ($file in Get-ChildItem -LiteralPath $root -File -Filter '*.lnk') {
+        if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        $link = $shell.CreateShortcut($file.FullName)
+        if ($link.TargetPath -eq $env:FRAME_PUCK_EXE -and !$link.Arguments) {
+            Remove-Item -LiteralPath $file.FullName
+            $count++
+        }
+    }
+}
+$count
+"""
+    import os
+    result = subprocess.run([str(system / "WindowsPowerShell/v1.0/powershell.exe"),
+                             "-NoProfile", "-NonInteractive", "-Command", script],
+                            env=dict(os.environ, FRAME_PUCK_EXE=str(Path(sys.executable).resolve())),
+                            cwd=system, capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        raise OSError("无法清理 Windows 快捷方式，请检查当前用户的桌面和开始菜单权限。")
+    return int(result.stdout.strip())
+
+
+def clear_pc(choices):
+    if not choices or not set(choices) <= PC_CHOICES:
+        raise ValueError("请选择有效的本机清理项。")
+    files = []
+    results = []
+    if "pc_cache" in choices:
+        files.append(SHORTCUT)
+        results.append("接收器缓存")
+    if "pc_prefs" in choices:
+        files.extend([CONNECTION, PREFERENCE])
+        results.append("连接与输入偏好")
+    if "pc_key" in choices:
         public = CLIENT_KEY.with_suffix(".pub")
         if CLIENT_KEY.is_symlink() or public.is_symlink():
             raise OSError("配对密钥是符号链接，已停止清理。")
@@ -139,8 +183,9 @@ def clear_pc(forget_key=False):
             if result.stdout.split()[:2] != public.read_bytes().split()[:2]:
                 raise OSError("配对密钥不匹配，已停止清理。")
         files.extend([CLIENT_KEY, public])
+        results.append("本机专用密钥")
+    if "pc_links" in choices:
+        results.append(f"Windows 快捷方式 {clear_links()} 个")
     for path in files:
         path.unlink(missing_ok=True)
-    if forget_key:
-        return "已清理本机设置和专用密钥。请在头显开发者设置中撤销此主机授权。"
-    return "已清理本机连接、设备偏好和接收器登记缓存。"
+    return "已处理 · " + "、".join(results) + "。"
