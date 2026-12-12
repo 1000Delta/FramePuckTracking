@@ -119,12 +119,44 @@ class Window:
         if not self.pending:
             return ""
         action = self.pending["action"]
-        if action == "clear_pc":
-            return "当前电脑 · 仅清理勾选的项目。"
         target = self.pending["target"]
         if self.pending["method"] == "ssh":
             target = self.pending["profile"] + " " + self.pending["address"]
+        if action == "clear_pc":
+            return f"确认后将检查头显 {target.strip()}。仅在头显桥接已清理时，才会清理下列本机项目。"
+        if action == "verify":
+            return f"正在检查头显 {target.strip()}，尚未清理 PC。"
+        if action == "blocked":
+            return f"头显 {target.strip()} · {self.pending['reason']}"
         return f"头显 {target.strip()} · 将单独连接并只清理勾选的项目。"
+
+    def verify_before_pc_cleanup(self, choices):
+        form = self.pending
+        form.update(action="verify", choices=choices)
+        self.phase = "login"
+        self.sf = "正在只读检查头显桥接状态…"
+        self.link = FrameConnection(self.events, form["profile"].strip(), form["address"].strip(), None,
+                                    form["method"], form["target"].strip(), form["user"].strip() or "steamos",
+                                    operation="verify")
+        self.link.start()
+
+    def finish_verification(self, error):
+        link, self.link = self.link, None
+        self.phase = "offline"
+        self.sf = "未连接"
+        form, self.pending = self.pending, None
+        if self.closing or link.cancel.is_set() or not form or form["action"] != "verify":
+            self.pc_result = "已取消检查，本机未清理。"
+            return
+        if not link.verified or error:
+            reason = connection_error(error) if error else "未收到头显的清理状态。"
+            self.record(reason)
+            self.pc_result = "未能确认头显桥接已清理，本机未清理。"
+            form.update(action="blocked", reason=reason[:300])
+            self.pending = form
+            return
+        self.record("已确认头显桥接已清理。")
+        self.pc_task("clear_pc", form["choices"])
 
     def record(self, text):
         self.log.append(time.strftime("%H:%M:%S  ") + text[:800])
@@ -213,6 +245,7 @@ class Window:
                     pcStatus=self.pc_status, pcResult=self.pc_result, pcBusy=self.pc_busy,
                     sshMissing=self.ssh_missing,
                     maintenance=self.maintenance_available(), revision=self.revision, confirm=self.confirmation(),
+                    cleanupStep=self.pending["action"] if self.pending else "",
                     profile=self.profile, address=self.address, method=self.method,
                     target=self.target, user=self.login, mode=self.mode,
                     native=self.input_method == NATIVE, picker=not locked and not self.pc_busy,
@@ -231,6 +264,18 @@ class Window:
     def dispatch(self, request):
         action = request.get("action")
         if self.pending:
+            if self.pending["action"] == "verify":
+                if action == "cancel":
+                    self.link.cancel.set()
+                    self.sf = "正在取消检查…"
+                return
+            if self.pending["action"] == "blocked":
+                if action in ("dismiss", "go_frame"):
+                    self.pending = None
+                    self.open_setup = action == "go_frame"
+                    if self.open_setup:
+                        self.setup_status = "先检查连接设置，再选择下方的「选择头显清理项」。请勿先点「连接头显」，以免重新部署桥接。"
+                return
             if action == "cancel":
                 self.pending = None
                 return
@@ -241,10 +286,10 @@ class Window:
             choices = {name for name in allowed if request.get(name) is True}
             if not choices:
                 return
-            request, self.pending = self.pending, None
             if action == "clear_pc":
-                self.pc_task(action, choices)
+                self.verify_before_pc_cleanup(choices)
                 return
+            request, self.pending = self.pending, None
             request["choices"] = choices
         elif action in ("clear_pc", "cleanup"):
             if self.maintenance_available():
@@ -465,6 +510,9 @@ class Window:
             elif key == "control" and self.link and not self.link.cancel.is_set():
                 self.control_reply(*value)
             elif key == "disconnected":
+                if self.link.operation == "verify":
+                    self.finish_verification(value)
+                    continue
                 cleaning = self.link.operation != "connect" and not self.link.cancel.is_set()
                 self.setup_state("offline")
                 self.link = None

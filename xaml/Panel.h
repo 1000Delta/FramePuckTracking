@@ -81,7 +81,7 @@ struct ControlPanel {
                 if ((i < 4) == choosingPC && selected(choices[i]))
                     request.SetNamedValue(choices[i], JsonValue::CreateBooleanValue(true));
         }
-        if ((name == L"connect" || name == L"pc_configure" || name == L"cleanup")
+        if ((name == L"connect" || name == L"pc_configure" || name == L"cleanup" || name == L"clear_pc")
             && phase == L"offline") {
             auto index = find<ComboBox>(L"method").SelectedIndex();
             if (index < 0) return;
@@ -126,7 +126,7 @@ struct ControlPanel {
         for (auto name : {L"connect", L"configure", L"skip", L"check", L"route_pc", L"route_frame",
                           L"tracking", L"acquire", L"recenter", L"brightness_down", L"brightness_up",
                           L"steam", L"pc_configure", L"pc_check", L"install_ssh", L"clear_pc",
-                          L"cleanup", L"confirm", L"cancel", L"smoothing_down", L"smoothing_up"}) {
+                          L"cleanup", L"confirm", L"cancel", L"dismiss", L"go_frame", L"smoothing_down", L"smoothing_up"}) {
             find<Button>(name).Click([this,name](auto&&, auto&&){
                 if (!initialized) return;
                 if (wcscmp(name, L"connect") == 0 && phase != L"offline") enqueue(L"disconnect");
@@ -180,9 +180,23 @@ struct ControlPanel {
             return;
         }
         auto confirm = state.GetNamedString(L"confirm");
-        show(L"prompt", !confirm.empty());
-        show(L"pages", confirm.empty());
-        show(L"navigation", confirm.empty());
+        auto step = state.GetNamedString(L"cleanupStep");
+        bool blocked = step == L"blocked", checking = step == L"verify";
+        bool prompt = !step.empty() && !blocked;
+        bool newBlocker = blocked && find(L"cleanupBlocker").Visibility() != Visibility::Visible;
+        show(L"prompt", prompt);
+        show(L"pages", !prompt);
+        show(L"navigation", !prompt);
+        show(L"pcOptions", step == L"clear_pc");
+        show(L"sfOptions", step == L"cleanup");
+        show(L"confirm", !checking);
+        show(L"verifying", checking);
+        text(L"promptTitle", checking ? L"检查头显清理状态" : L"确认清理范围");
+        label(L"confirm", step == L"clear_pc" ? L"检查并清理 PC" : L"确认清理");
+        find<ScrollViewer>(L"mainView").IsEnabled(!blocked);
+        show(L"cleanupBlocker", blocked);
+        text(L"blockReason", blocked ? confirm : L"");
+        if (newBlocker) find<Button>(L"dismiss").Focus(FocusState::Programmatic);
         text(L"warning", confirm);
         text(L"pcPuck", state.GetNamedString(L"sc"));
         text(L"pcStatus", state.GetNamedString(L"pcStatus"));

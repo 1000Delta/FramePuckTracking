@@ -55,7 +55,7 @@
             <Setter Property="Background" Value="#121B27"/>
         </Style>
     </Grid.Resources>
-    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <ScrollViewer x:Name="mainView" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel MaxWidth="880" Padding="28,22,28,26" Spacing="16">
             <Grid>
                 <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
@@ -87,14 +87,15 @@
             </Border>
             <Border x:Name="prompt" Style="{StaticResource Card}" Visibility="Collapsed">
                 <StackPanel Spacing="12">
-                    <TextBlock Text="确认清理范围" Style="{StaticResource Section}"/>
+                    <TextBlock x:Name="promptTitle" Text="确认清理范围" Style="{StaticResource Section}"/>
+                    <ProgressBar x:Name="verifying" IsIndeterminate="True" Visibility="Collapsed" Foreground="#63E1C2"/>
                     <TextBlock x:Name="warning" Style="{StaticResource Note}"/>
                     <StackPanel x:Name="pcOptions" Spacing="4">
                         <CheckBox x:Name="pc_links" Content="当前 EXE 的桌面和开始菜单快捷方式"/>
                         <CheckBox x:Name="pc_cache" Content="Steam 输入接收器的登记缓存"/>
                         <CheckBox x:Name="pc_prefs" Content="重置头显连接资料和输入偏好"/>
                         <CheckBox x:Name="pc_key" Content="删除本机专用配对密钥（下次需要重新配对）"/>
-                        <TextBlock Style="{StaticResource Note}" Text="保留 Windows OpenSSH、Steam 和用户添加的库条目。要同时撤销头显授权，请先清理头显。"/>
+                        <TextBlock Style="{StaticResource Note}" Text="保留 Windows OpenSSH、Steam 和用户添加的库条目。若已撤销配对，请在「配置头显」改用密码或已有 SSH 配置进行检查。"/>
                     </StackPanel>
                     <StackPanel x:Name="sfOptions" Spacing="4">
                         <CheckBox x:Name="sf_bridge" Content="专用桥接程序和临时服务的残留文件"/>
@@ -191,7 +192,7 @@
                 <Border Style="{StaticResource Card}">
                     <StackPanel Spacing="12">
                         <TextBlock Text="清理本机" Style="{StaticResource Section}"/>
-                        <TextBlock Style="{StaticResource Note}" Text="断开后可选择清理项目。默认保留配对密钥、连接资料、输入偏好和系统依赖。"/>
+                        <TextBlock Style="{StaticResource Note}" Text="请先清理头显桥接。清理本机前会联网核实，默认保留配对密钥、连接资料、输入偏好和系统依赖。"/>
                         <Button x:Name="clear_pc" Content="选择本机清理项"/>
                     </StackPanel>
                 </Border>
@@ -238,4 +239,19 @@
             </Grid>
         </StackPanel>
     </ScrollViewer>
+    <Grid x:Name="cleanupBlocker" Background="#AA050C13" Visibility="Collapsed" Padding="24">
+        <Border Style="{StaticResource Card}" MaxWidth="490" VerticalAlignment="Center">
+            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                <StackPanel Spacing="14">
+                    <TextBlock Text="请先清理头显" Style="{StaticResource Section}"/>
+                    <TextBlock x:Name="blockReason" TextWrapping="Wrap" Foreground="#FFCAA8"/>
+                    <TextBlock Style="{StaticResource Note}" Text="本次 PC 清理已停止。请在「配置头显」中检查连接并清理桥接，然后再清理 PC。"/>
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+                        <Button x:Name="dismiss" Content="取消"/>
+                        <Button x:Name="go_frame" Content="前往配置头显" Style="{StaticResource Primary}"/>
+                    </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
+        </Border>
+    </Grid>
 </Grid>

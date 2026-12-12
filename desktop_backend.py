@@ -152,7 +152,43 @@ def ssh_args(profile, address, port):
                       if " " in line)
         key_alias = fields.get("hostkeyalias") or fields["hostname"]
         args += ["-o", f"HostKeyAlias={key_alias}", "-o", f"HostName={ip}"]
+    if port is None:
+        return args + ["-o", "ClearAllForwardings=yes", profile]
     return args + ["-R", f"127.0.0.1:{PORT}:127.0.0.1:{port}", profile]
+
+
+# This command runs directly over SSH. Do not stage the bridge even temporarily:
+# creating a session directory would itself invalidate the cleanup check.
+VERIFY_FRAME = r'''
+import os, platform, subprocess, sys
+from pathlib import Path
+
+def output(*args):
+    return subprocess.check_output(args, timeout=8, text=True).strip()
+
+if (platform.machine() != "aarch64" or os.geteuid() == 0
+        or output("atomupd-manager", "tracked-variant") != "vr"):
+    sys.exit("无法确认当前登录目标是 Steam Frame 的普通用户。")
+base = Path.home() / ".local/share"
+issues = []
+if output("systemctl", "--user", "list-units", "--all", "--plain", "--no-legend", "--no-pager",
+          "--state=active,activating,deactivating,reloading,failed", "frame-puck-live.service"):
+    issues.append("桥接服务")
+try:
+    (base / "controller-utils/app/controller-utils-pc-puck").lstat()
+except FileNotFoundError:
+    pass
+else:
+    issues.append("专用桥接程序")
+try:
+    if any(p.name.startswith("session.") for p in (base / "frame-puck-tracking").iterdir()):
+        issues.append("会话残留")
+except FileNotFoundError:
+    pass
+if issues:
+    sys.exit("头显尚未清理：" + "、".join(issues) + "。")
+print("SF_BRIDGE_ABSENT")
+'''
 
 
 def frame_payload():
@@ -251,13 +287,16 @@ class FrameConnection(threading.Thread):
         super().__init__(daemon=True)
         self.events = events
         self.profile, self.address, self.port = profile, address, port
-        if operation not in ("connect", "cleanup"):
+        if operation not in ("connect", "cleanup", "verify"):
             raise ValueError("未知的头显操作")
         self.choices = set(choices or ())
         if (not self.choices <= self.CHOICES or (operation == "cleanup") != bool(self.choices)
                 or ("sf_pair" in self.choices and method != "devkit")):
             raise ValueError("无效的清理范围或连接方式")
         self.operation = operation
+        self.verified = False
+        if operation == "verify":
+            self.port = None
         self.method, self.target, self.user = method, target, user
         self.cancel = threading.Event()
         self.commands = queue.Queue()
@@ -278,12 +317,16 @@ class FrameConnection(threading.Thread):
                     self.method, self.target, self.user, self.port, PORT, self.cancel,
                     lambda msg: self.events.put(("auth", msg)), auth_lifetime.name, cleanup=self.operation != "connect")
             transport = args.copy()
-            payload = frame_payload()
-            options = sorted(self.choices)
-            if "sf_pair" in self.choices:
-                options.append(pairing_digest())
-            args += ["bash -c " + shlex.quote(REMOTE) + " frame-puck " +
-                     shlex.join([str(len(payload)), self.operation, *options])]
+            if self.operation == "verify":
+                payload = b""
+                args += ["python3 -IBu -c " + shlex.quote(VERIFY_FRAME)]
+            else:
+                payload = frame_payload()
+                options = sorted(self.choices)
+                if "sf_pair" in self.choices:
+                    options.append(pairing_digest())
+                args += ["bash -c " + shlex.quote(REMOTE) + " frame-puck " +
+                         shlex.join([str(len(payload)), self.operation, *options])]
             if self.cancel.is_set():
                 return
             helper_dir = env["PATH"].split(os.pathsep, 1)[0] if env else None
@@ -319,6 +362,12 @@ class FrameConnection(threading.Thread):
                     reader.join(1)
                 while not lines.empty():
                     line = lines.get_nowait()
+                    if self.operation == "verify":
+                        if line == "SF_BRIDGE_ABSENT":
+                            phase = "verified"
+                        elif line:
+                            detail = line
+                        continue
                     if line == "SF_CHECK" and phase == "login":
                         phase = "checking"
                         deadline = time.monotonic() + (45 if self.operation == "connect" else 900)
@@ -358,6 +407,9 @@ class FrameConnection(threading.Thread):
                     if reader.is_alive() or not lines.empty():
                         continue
                     if phase == "cleaned" and process.returncode == 0:
+                        detail = ""
+                    if phase == "verified" and process.returncode == 0:
+                        self.verified = True
                         detail = ""
                     break
                 if send_errors:

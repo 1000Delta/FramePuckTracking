@@ -159,10 +159,12 @@ def interactive_ssh(method, address, user, port, remote_port, cancel, notify, li
     else:
         raise ValueError("未知连接方式")
     notify("首次连接请核对主机指纹。" + ("请在密码窗口输入头显的开发者模式密码。" if method == "password" else "正在使用配对密钥登录。"))
+    forwarding = (["-o", "ClearAllForwardings=yes"] if port is None else
+                  ["-R", f"127.0.0.1:{remote_port}:127.0.0.1:{port}"])
     args = [ssh_tool(), "-F", "none", "-T", "-o", "BatchMode=no", "-o", "StrictHostKeyChecking=ask",
             "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=7",
             "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2", *auth,
-            "-R", f"127.0.0.1:{remote_port}:127.0.0.1:{port}", "-l", user, host]
+            *forwarding, "-l", user, host]
     env = dict(os.environ, SSH_ASKPASS=helper.name, SSH_ASKPASS_REQUIRE="force",
                PATH=str(helper.parent) + os.pathsep + os.environ.get("PATH", ""),
                FRAME_PUCK_AUTH_LIFETIME=lifetime, FRAME_PUCK_AUTH_TARGET=f"{user}@{host}")

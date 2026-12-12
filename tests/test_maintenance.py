@@ -155,6 +155,86 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(last[1] == "", success)
             self.assertNotIn("connected", [k for k, v in events.queue])
 
+    def test_read_only_probe_only_checks_bridge_artifacts(self):
+        share = self.root / ".local/share"
+        app = share / "controller-utils/app"
+        app.mkdir(parents=True)
+        (app / "controller-utils").touch()
+        state = share / "frame-puck-tracking"
+        state.mkdir()
+        (state / "installed.json").touch()
+        (state / "uhid.json").touch()
+        def probe():
+            exec(desktop_backend.VERIFY_FRAME, {})
+        with patch.object(Path, "home", return_value=self.root), \
+                patch.object(frame.platform, "machine", return_value="aarch64"), \
+                patch.object(frame.os, "geteuid", return_value=1000, create=True), \
+                patch.object(frame.subprocess, "check_output", side_effect=["vr", "", "vr", "active", "vr", "", "vr", "", "other"]):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                probe()
+                self.assertEqual(out.getvalue().strip(), "SF_BRIDGE_ABSENT")
+            with self.assertRaisesRegex(SystemExit, "桥接服务"):
+                probe()
+            helper = app / "controller-utils-pc-puck"
+            helper.touch()
+            with self.assertRaisesRegex(SystemExit, "专用桥接程序"):
+                probe()
+            self.assertTrue(helper.exists())
+            helper.unlink()
+            (state / "session.abc123").mkdir()
+            with self.assertRaisesRegex(SystemExit, "会话残留"):
+                probe()
+            with self.assertRaisesRegex(SystemExit, "无法确认"):
+                probe()
+
+    def test_verification_never_uploads_and_requires_marker_and_exit_zero(self):
+        args = desktop_backend.ssh_args("frame", "", None)
+        self.assertNotIn("-R", args)
+        self.assertIn("ClearAllForwardings=yes", args)
+        for output, code, success in (("SF_BRIDGE_ABSENT", 0, True), ("SF_BRIDGE_ABSENT", 1, False),
+                                      ("SF_CLEANED", 0, False), ("", 0, False), ("offline", 255, False)):
+            events = queue.Queue()
+            conn = desktop_backend.FrameConnection(events, "frame", "", None, operation="verify")
+            script = f"import sys; print('{output}'); sys.exit({code})"
+            with patch.object(desktop_backend, "ssh_args", return_value=[sys.executable, "-c", script]), \
+                    patch.object(desktop_backend, "frame_payload") as payload:
+                conn.run()
+                payload.assert_not_called()
+            self.assertEqual(conn.verified, success)
+            self.assertEqual(list(events.queue)[-1][1] == "", success)
+
+    def test_pc_cleanup_requires_fresh_verification_and_does_not_survive_cancel(self):
+        for verified, reason, cancel, next_action in (
+                (False, "头显尚未清理", False, "go_frame"), (False, "offline", False, "dismiss"),
+                (False, "", False, "dismiss"), (True, "", True, None), (True, "", False, None)):
+            app = desktop.Window.__new__(desktop.Window)
+            app.pc_busy = app.reconnect = app.closing = app.open_setup = False
+            app.link = app.lease = app.native = app.pending = None
+            app.events = queue.Queue()
+            app.log = []
+            form = dict(action="clear_pc", method="password", profile="", address="",
+                        target="example.local", user="steamos")
+            with patch.object(desktop_backend.FrameConnection, "start"), patch.object(app, "pc_task") as task:
+                app.dispatch(form)
+                app.dispatch(dict(action="confirm", pc_cache=True))
+                self.assertEqual(app.link.operation, "verify")
+                self.assertEqual(app.link.target, "example.local")
+                task.assert_not_called()
+                if cancel:
+                    app.dispatch(dict(action="cancel"))
+                app.link.verified = verified
+                app.finish_verification(reason)
+                if verified and not cancel:
+                    task.assert_called_once_with("clear_pc", {"pc_cache"})
+                else:
+                    if next_action:
+                        self.assertEqual(app.pending["action"], "blocked")
+                        app.dispatch(dict(action="confirm", pc_key=True))
+                        app.dispatch(dict(action=next_action))
+                        self.assertEqual(app.open_setup, next_action == "go_frame")
+                    task.assert_not_called()
+                self.assertIsNone(app.pending)
+
     def test_frame_cleanup_only_removes_recognized_files(self):
         app = self.base / "app"
         app.mkdir(parents=True)
