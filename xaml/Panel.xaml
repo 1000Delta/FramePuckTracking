@@ -60,14 +60,17 @@
                     <ColumnDefinition Width="10"/>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto" MaxWidth="182"/>
+                    <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="32"/>
                 </Grid.ColumnDefinitions>
                 <Ellipse Width="9" Height="9" VerticalAlignment="Center"/>
                 <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="14" TextWrapping="Wrap"/>
                 <TextBlock Grid.Column="2" VerticalAlignment="Center" TextAlignment="Right" FontSize="13" TextWrapping="Wrap"/>
-                <Button Grid.Column="3" FontFamily="Segoe MDL2 Assets" Content="&#xE72C;" FontSize="13"
+                <Button Grid.Column="4" FontFamily="Segoe MDL2 Assets" Content="&#xE72C;" FontSize="13"
                         Width="30" Height="29" MinWidth="0" MinHeight="0" Padding="0" Background="Transparent"
                         HorizontalAlignment="Center" Foreground="#B4C2D4"/>
+                <Button Grid.Column="3" Content="创建" Padding="10,2" Height="28" MinHeight="0" MinWidth="0"
+                        Visibility="Collapsed" FontSize="13" Foreground="#83E4D0"/>
             </Grid>
         </DataTemplate>
     </Grid.Resources>
@@ -197,13 +200,15 @@
                             <Button x:Name="pc_check" Content="检测全部" HorizontalAlignment="Right"/>
                         </Grid>
                         <TextBlock x:Name="pcPuck" Style="{StaticResource Note}"/>
+                        <TextBlock x:Name="pcKeyInfo" Style="{StaticResource Note}" IsTextSelectionEnabled="True"/>
+                        <TextBlock x:Name="linkResult" TextWrapping="Wrap" Foreground="#9CDCD1"/>
                         <StackPanel x:Name="pcRows"/>
                         <Button x:Name="install_ssh" Content="安装系统 OpenSSH 客户端（需管理员授权）" Visibility="Collapsed"/>
                         <StackPanel Orientation="Horizontal" Spacing="8">
                             <Button x:Name="pc_configure" Content="配置 PC" Style="{StaticResource Primary}"/>
                             <Button x:Name="steam" Content="打开 Steam"/>
                         </StackPanel>
-                        <TextBlock Style="{StaticResource Note}" Text="配置会保存「配置头显」中的连接选项。选用开发者配对时，会在本机准备专用密钥。"/>
+                        <TextBlock Style="{StaticResource Note}" Text="可在「配置头显」选择密钥。只有使用自动开发者配对时才需要应用专用密钥。"/>
                         <TextBlock Style="{StaticResource Note}" Text="仅通用模式需将当前 EXE 添加到 Steam 库，启用游戏手柄布局并从库启动一次。"/>
                         <TextBlock x:Name="pcResult" TextWrapping="Wrap" Foreground="#9CDCD1" IsTextSelectionEnabled="True"/>
                     </StackPanel>
@@ -226,6 +231,24 @@
                         <TextBox x:Name="address" Margin="0,12,0,0" Header="覆盖 IP（可选）" MaxLength="64"/>
                         <TextBox x:Name="target" Margin="0,12,0,0" Header="头显 IP 或主机名" MaxLength="255"/>
                         <TextBox x:Name="user" Margin="0,12,0,0" Header="用户名" MaxLength="32"/>
+                        <StackPanel x:Name="keyOptions" Margin="0,14,0,0" Spacing="8">
+                            <TextBlock Text="SSH 密钥" FontWeight="SemiBold"/>
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <ComboBox x:Name="identity" AutomationProperties.Name="选择 SSH 密钥"/>
+                                <Button x:Name="browseKey" Grid.Column="1" Content="浏览…"/>
+                            </Grid>
+                            <TextBlock x:Name="keyHint" Style="{StaticResource Note}"/>
+                            <TextBlock x:Name="keyLocked" Style="{StaticResource Note}" Text="如需更换密钥，请先断开头显。"/>
+                            <TextBlock x:Name="keyInfo" Style="{StaticResource Note}" IsTextSelectionEnabled="True"/>
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button x:Name="save_identity" Content="验证并保存"/>
+                                <Button x:Name="testKey" Content="重新检测"/>
+                            </StackPanel>
+                            <TextBlock x:Name="keyResult" Foreground="#9CDCD1" TextWrapping="Wrap"/>
+                        </StackPanel>
                     </StackPanel>
                 </Border>
                 <Border Style="{StaticResource Card}">

@@ -1,4 +1,5 @@
 import hashlib
+import base64
 import http.client
 import ipaddress
 import json
@@ -31,6 +32,61 @@ def ssh_tool(name="ssh"):
     if not all((folder / file).is_file() for file in ("ssh.exe", "ssh-keygen.exe")):
         raise OSError("请在「配置 PC」安装 Windows OpenSSH 客户端。")
     return str(folder / (name + ".exe"))
+
+
+def selected_key(value):
+    path = Path(value).expanduser()
+    if not path.is_absolute() or str(path).startswith("\\\\") or path.suffix.lower() == ".pub":
+        raise ValueError("请选择本机的 SSH 私钥文件，不要选择 .pub 公钥。")
+    if not path.is_file():
+        raise ValueError("所选密钥已移动或不存在，请重新选择。")
+    return path
+
+
+def ssh_profile(profile):
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", profile):
+        raise ValueError("请填写有效的 SSH 别名或 user@host")
+    config = subprocess.run([ssh_tool(), "-G", profile], capture_output=True, timeout=5,
+                            creationflags=subprocess.CREATE_NO_WINDOW, check=True)
+    fields = {}
+    paths = []
+    for line in config.stdout.decode(errors="replace").splitlines():
+        key, _, value = line.partition(" ")
+        if key == "identityfile":
+            paths.append(value.strip('"'))
+        else:
+            fields[key] = value
+    return fields, paths
+
+
+def identity_choices(profile, current=""):
+    # Only inspect configured filenames and local public-key companions.
+    folder = Path.home() / ".ssh"
+    candidates = [CLIENT_KEY]
+    try:
+        _, configured = ssh_profile(profile)
+        for value in configured:
+            candidates.append(Path(value.replace("%d", str(Path.home()))).expanduser())
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
+        pass
+    candidates.extend(path.with_suffix("") for path in sorted(folder.glob("*.pub")))
+    result = [current] if current else []
+    for path in dict.fromkeys(candidates):
+        if (path.is_absolute() and not str(path).startswith("\\\\") and path.is_file()
+                and str(path) not in result and path.suffix.lower() != ".pub"):
+            result.append(str(path))
+    return result
+
+
+def public_fingerprint(path):
+    try:
+        public = Path(str(path) + ".pub")
+        if public.is_symlink() or public.stat().st_size > 32768:
+            return None
+        blob = base64.b64decode(public.read_bytes().split()[1], validate=True)
+        return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 def frame_host(value):
@@ -137,7 +193,8 @@ def wait_for_sshd(host, cancel):
             cancel.wait(.5)
 
 
-def interactive_ssh(method, address, user, port, remote_port, cancel, notify, lifetime, *, cleanup=False):
+def interactive_ssh(method, address, user, port, remote_port, cancel, notify, lifetime, *, cleanup=False,
+                    identity_file=""):
     host = frame_host(address)
     if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
         raise ValueError("请输入有效的头显用户名，默认是 steamos")
@@ -146,7 +203,9 @@ def interactive_ssh(method, address, user, port, remote_port, cancel, notify, li
     if not helper.is_file():
         raise OSError("缺少 SSH 登录窗口组件，请使用完整的 Windows 一体版。")
     if method == "devkit":
-        if cleanup:
+        if identity_file:
+            identity = ["-i", str(selected_key(identity_file)), "-o", "IdentitiesOnly=yes"]
+        elif cleanup:
             if not CLIENT_KEY.is_file():
                 raise OSError("没有本机配对密钥，请用密码或已有 SSH 配置清理头显。")
             identity = ["-i", str(CLIENT_KEY), "-o", "IdentitiesOnly=yes"]

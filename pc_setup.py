@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-from frame_pairing import CLIENT_KEY, ensure_key, frame_host, system_directory, ssh_tool, pairing_digest
+from frame_pairing import CLIENT_KEY, ensure_key, frame_host, system_directory, ssh_tool, pairing_digest, selected_key
 from input_route import CONFIG_DIR, SHORTCUT, is_shortcut, library_shortcut
 from windows_hid import steam_sdl, steam_file
 from frame.setup_frame import arm_binary
@@ -64,8 +64,9 @@ try {
 
 PC_LABELS = {
     "steam": "桌面 Steam", "sdl": "SDL3 手柄接口", "ssh": "Windows OpenSSH", "keygen": "SSH 密钥工具",
-    "askpass": "授权窗口", "binary": "内置 ARM64 桥接程序", "pair": "开发者配对密钥（可选）",
-    "shortcut": "Steam 库快捷方式（通用模式）", "cache": "接收器登记缓存", "links": "Windows 快捷方式（可选）",
+    "askpass": "授权窗口", "binary": "内置 ARM64 桥接程序", "auth": "当前头显授权密钥", "pair": "应用专用密钥（可选）",
+    "shortcut": "Steam 库快捷方式（通用模式）", "cache": "接收器登记缓存",
+    "links": "桌面快捷方式", "menu": "开始菜单快捷方式",
     "connection": "本机连接设置", "preference": "输入偏好",
 }
 
@@ -103,18 +104,20 @@ def pc_item(key):
     if key == "binary":
         path = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "build/controller-utils-pc-puck-arm64"
         return ("ok", "已内置") if arm_binary(path) else ("warn", "文件不完整")
+    if key == "auth":
+        return "idle", "待验证"
     if key == "pair":
         public = CLIENT_KEY.with_suffix(".pub")
         if not CLIENT_KEY.exists() and not public.exists():
-            return "missing", "未配对"
+            return "idle", "未创建"
         if not CLIENT_KEY.is_file() or not public.is_file():
             return "warn", "密钥对不完整"
         pairing_digest()
         return "ok", "密钥对匹配"
     if key == "shortcut":
         return ("ok", "已添加") if library_shortcut() else ("missing", "未检测到")
-    if key == "links":
-        count = windows_links()
+    if key in LINK_FOLDERS:
+        count = windows_links(item=key)
         return ("ok", f"已创建 · {count}") if count else ("missing", "未创建")
     paths = {"connection": CONNECTION, "preference": PREFERENCE, "cache": SHORTCUT}
     path = paths[key]
@@ -130,6 +133,11 @@ def pc_item(key):
         if not (isinstance(data, dict) and data.get("method", "ssh") in ("devkit", "password", "ssh")
                 and all(isinstance(data.get(k), str) for k in ("profile", "address"))):
             return "warn", "连接参数不完整"
+        if data.get("identity") and data.get("method") != "password":
+            try:
+                selected_key(data["identity"])
+            except (ValueError, TypeError, OSError, RuntimeError):
+                return "warn", "已选密钥不可用"
     elif data not in ("generic", "native"):
         return "warn", "偏好无效"
     return "ok", "已保存"
@@ -164,17 +172,24 @@ def configure_pc(settings):
     ssh_tool()
     if settings["method"] in ("devkit", "password"):
         frame_host(settings["target"])
-    if settings["method"] == "devkit":
+    if settings.get("identity"):
+        selected_key(settings["identity"])
+    elif settings["method"] == "devkit":
         ensure_key(CLIENT_KEY)
     save_connection(CONNECTION, settings)
     return "本机设置已保存。请在「配置头显」连接并检查 Steam Frame。"
 
 
 PC_CHOICES = {"pc_cache", "pc_links", "pc_prefs", "pc_key"}
+LINK_FOLDERS = {"links": "DesktopDirectory", "menu": "Programs"}
 
 
-def windows_links(*, remove=False):
+def windows_links(*, item=None, remove=False, create=False):
+    if (create and (remove or item not in LINK_FOLDERS)) or (item is not None and item not in LINK_FOLDERS):
+        raise ValueError("无效的快捷方式位置")
     if not getattr(sys, "frozen", False):
+        if create:
+            raise OSError("请从正式 EXE 创建快捷方式。")
         return 0
     system = system_directory()
     # Only shortcuts launching this exact EXE without extra arguments.
@@ -183,14 +198,34 @@ $ErrorActionPreference = 'Stop'
 $shell = New-Object -ComObject WScript.Shell
 $count = 0
 foreach ($folder in 'DesktopDirectory','Programs') {
+    if ($env:FRAME_PUCK_FOLDER -and $folder -ne $env:FRAME_PUCK_FOLDER) { continue }
     $root = [Environment]::GetFolderPath($folder)
-    if (-not $root -or -not (Test-Path -LiteralPath $root)) { continue }
+    if (-not $root -or -not (Test-Path -LiteralPath $root)) { throw 'Missing shell folder' }
     foreach ($file in Get-ChildItem -LiteralPath $root -File -Filter '*.lnk') {
         if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
         $link = $shell.CreateShortcut($file.FullName)
         if ($link.TargetPath -eq $env:FRAME_PUCK_EXE -and !$link.Arguments) {
             if ($env:FRAME_PUCK_REMOVE -eq '1') { Remove-Item -LiteralPath $file.FullName }
             $count++
+        }
+    }
+    if ($env:FRAME_PUCK_CREATE -eq '1' -and $count -eq 0) {
+        $dest = Join-Path $root 'Frame Puck Tracking.lnk'
+        if (Test-Path -LiteralPath $dest) { exit 17 }
+        $temp = Join-Path $root ([guid]::NewGuid().ToString() + '.lnk')
+        try {
+            $link = $shell.CreateShortcut($temp)
+            $link.TargetPath = $env:FRAME_PUCK_EXE
+            $link.WorkingDirectory = [IO.Path]::GetDirectoryName($env:FRAME_PUCK_EXE)
+            $link.Description = 'Frame Puck Tracking'
+            $link.IconLocation = $env:FRAME_PUCK_EXE + ',0'
+            $link.Save()
+            $check = $shell.CreateShortcut($temp)
+            if ($check.TargetPath -ne $env:FRAME_PUCK_EXE -or $check.Arguments) { throw 'Invalid link' }
+            [IO.File]::Move($temp, $dest)
+            $count++
+        } finally {
+            if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp }
         }
     }
 }
@@ -200,10 +235,14 @@ $count
     result = subprocess.run([str(system / "WindowsPowerShell/v1.0/powershell.exe"),
                              "-NoProfile", "-NonInteractive", "-Command", script],
                             env=dict(os.environ, FRAME_PUCK_EXE=str(Path(sys.executable).resolve()),
+                                     FRAME_PUCK_FOLDER=LINK_FOLDERS.get(item, ""),
+                                     FRAME_PUCK_CREATE="1" if create else "0",
                                      FRAME_PUCK_REMOVE="1" if remove else "0"),
                             cwd=system, capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode == 17:
+        raise OSError("同名快捷方式已存在且目标不同，已保留。请先重命名旧快捷方式。")
     if result.returncode:
-        raise OSError("无法清理 Windows 快捷方式，请检查当前用户的桌面和开始菜单权限。")
+        raise OSError("无法处理 Windows 快捷方式，请检查桌面和开始菜单权限。")
     return int(result.stdout.strip())
 
 

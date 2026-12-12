@@ -2,11 +2,13 @@ import ctypes
 import json
 import os
 import queue
+import subprocess
 import sys
 import time
 import threading
 
-from desktop_backend import ControllerWorker, FrameConnection
+from desktop_backend import ControllerWorker, FrameConnection, check_authorization
+from frame_pairing import identity_choices
 from frame.setup_frame import SF_LABELS
 from input_route import InputLease, receiver, shortcut_id
 from native_route import NativeRoute
@@ -36,10 +38,18 @@ def load_connection():
         if isinstance(data, dict) and all(isinstance(data.get(k), str) for k in ("profile", "address")):
             method = data.get("method", "ssh")
             return (data["profile"], data["address"], method if isinstance(method, str) and method in METHODS else "ssh",
-                    data.get("target") or data["address"] or "frame.local", data.get("user") or "steamos")
+                    data.get("target") or data["address"] or "frame.local", data.get("user") or "steamos",
+                    data.get("identity", "") if method != "password" and isinstance(data.get("identity"), str) else "")
     except (OSError, ValueError):
         pass
-    return "frame", "", "devkit", "frame.local", "steamos"
+    return "frame", "", "devkit", "frame.local", "steamos", ""
+
+
+def connection_form(request):
+    form = {k: request.get(k, "").strip() for k in ("method", "profile", "address", "target", "user", "identity")}
+    if form["method"] == "password":
+        form["identity"] = ""
+    return form
 
 
 def device_text(message):
@@ -66,7 +76,9 @@ class Window:
     """Controller and connection state for the native XAML control panel."""
 
     def __init__(self):
-        self.profile, self.address, self.method, self.target, self.login = load_connection()
+        self.profile, self.address, self.method, self.target, self.login, self.identity = load_connection()
+        self.identities = [self.identity] if self.identity else []
+        self.key_info = ""
         self.mode = "auto"
         self.sc = "正在检测 Puck…"
         self.sf = "未连接"
@@ -105,15 +117,43 @@ class Window:
             return
         self.pc_busy = True
         self.pc_checking = item
+        form = connection_form(settings) if isinstance(settings, dict) else dict(
+            profile=self.profile, address=self.address, method=self.method,
+            target=self.target, user=self.login, identity=self.identity)
+        if item in ("auth", "all"):
+            self.key_info = "正在核对当前头显的密钥授权…"
         self.pc_result = "正在安装 Windows OpenSSH 客户端，请确认管理员授权…" if action == "install_ssh" else "正在处理…"
 
         def work():
             cleared = False
+            keys = info = None
+            saved = False
+            auth = None
             try:
+                if action in ("pc_check", "save_identity", "pc_configure") and item in ("auth", "all"):
+                    keys = identity_choices(form["profile"], form["identity"])
+                    try:
+                        auth, info = check_authorization(form, keys)
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        auth = ("warn", "无法验证")
+                        info = str(error) if isinstance(error, ValueError) else "请检查头显连接和系统 SSH 配置。"
                 if action == "install_ssh":
                     result = pc_setup.install_ssh()
+                elif action == "create_link":
+                    pc_setup.windows_links(item=item, create=True)
+                    result = pc_setup.PC_LABELS[item] + "已就绪。"
+                elif action == "save_identity":
+                    if auth[0] != "ok":
+                        raise ValueError("密钥未验证，未更改保存的连接设置。")
+                    pc_setup.save_connection(CONFIG, form)
+                    saved = True
+                    result = "已验证并保存。后续连接将使用此选择。"
                 elif action == "pc_configure":
-                    result = pc_setup.configure_pc(settings)
+                    if form["identity"] and auth[0] != "ok":
+                        raise ValueError("所选密钥未通过验证，未覆盖已保存的连接。")
+                    result = pc_setup.configure_pc(form)
+                    saved = True
+                    keys = identity_choices(form["profile"], form["identity"])
                 elif action == "clear_pc":
                     result = pc_setup.clear_pc(settings)
                     cleared = "pc_prefs" in settings
@@ -123,9 +163,15 @@ class Window:
                 result = f"操作失败 · {error}"
             try:
                 status = pc_setup.inspect_pc(item)
+                if action == "save_identity":
+                    status.update(pc_setup.inspect_pc("connection"))
             except Exception as error:
                 status = {}
                 result = f"本机检查失败 · {error}"
+            if auth is not None:
+                status["auth"] = auth
+            if item in ("auth", "all"):
+                self.events.put(("keys", (keys, info or "", form if saved else None)))
             self.events.put(("pc_done", (status, result, cleared, pc_setup.ssh_missing())))
 
         threading.Thread(target=work, daemon=True).start()
@@ -155,7 +201,7 @@ class Window:
             self.setup_status = self.sf = "正在只读检查头显…"
             self.link = FrameConnection(self.events, form["profile"].strip(), form["address"].strip(), None,
                                         form["method"], form["target"].strip(), form["user"].strip() or "steamos",
-                                        operation="audit", item=item)
+                                        operation="audit", item=item, identity_file=form.get("identity", ""))
             self.link.start()
 
     def audit_failed(self):
@@ -187,7 +233,7 @@ class Window:
         self.sf = "正在只读检查头显桥接状态…"
         self.link = FrameConnection(self.events, form["profile"].strip(), form["address"].strip(), None,
                                     form["method"], form["target"].strip(), form["user"].strip() or "steamos",
-                                    operation="verify")
+                                    operation="verify", identity_file=form.get("identity", ""))
         self.link.start()
 
     def finish_verification(self, error):
@@ -302,6 +348,7 @@ class Window:
                              bool(self.phase in ("ready", "install", "access", "blocked") and self.link
                                   and not self.link.cancel.is_set())),
                     pcResult=self.pc_result, pcBusy=self.pc_busy,
+                    identity=self.identity, identities=self.identities, keyInfo=self.key_info,
                     sshMissing=self.ssh_missing,
                     maintenance=self.maintenance_available(), revision=self.revision, confirm=self.confirmation(),
                     cleanupStep=self.pending["action"] if self.pending else "",
@@ -355,11 +402,17 @@ class Window:
                 self.pending = request.copy()
             return
         if action == "pc_check" and not self.pc_busy:
-            self.pc_task(action, item=request.get("item", "all"))
+            self.pc_task(action, request if "method" in request else None, request.get("item", "all"))
+        elif action == "create_link" and not self.pc_busy and request.get("item") in pc_setup.LINK_FOLDERS:
+            self.pc_task(action, item=request["item"])
+        elif action == "save_identity" and self.maintenance_available():
+            self.pc_task(action, connection_form(request), "auth")
         elif action == "sf_check":
             self.audit_frame(request)
         elif action == "form_changed" and not self.link:
             self.reset_frame_items()
+            self.key_info = ""
+            self.pc_items.pop("auth", None)
         elif action == "install_ssh" and self.ssh_missing and self.maintenance_available():
             self.pc_task(action)
         elif action == "steam":
@@ -372,12 +425,16 @@ class Window:
             if action != "pc_configure" and not self.port:
                 self.setup_status = "本机桥接端口不可用，请重启应用。"
                 return
-            self.method = request["method"]
-            self.profile, self.address = request["profile"], request["address"]
-            self.target, self.login = request["target"], request["user"]
+            form = connection_form(request)
             if action == "pc_configure":
-                self.pc_task(action, {k: request[k].strip() for k in ("method", "profile", "address", "target", "user")})
+                self.pc_task(action, form)
             else:
+                self.method, self.identity = form["method"], form["identity"]
+                self.profile, self.address = form["profile"], form["address"]
+                self.target, self.login = form["target"], form["user"]
+                if self.identity and "sf_pair" in request.get("choices", ()):
+                    self.setup_status = "请使用自动配对方式撤销本应用的专用授权。"
+                    return
                 self.toggle(action, request.get("choices"))
         elif action == "disconnect" and self.link:
             self.toggle()
@@ -530,19 +587,29 @@ class Window:
         self.reset_frame_items()
         self.setup_state("login")
         self.link = FrameConnection(self.events, self.profile.strip(), self.address.strip(), self.port,
-                                    self.method, self.target.strip(), self.login.strip() or "steamos", operation=operation, choices=choices)
+                                    self.method, self.target.strip(), self.login.strip() or "steamos",
+                                    operation=operation, choices=choices, identity_file=self.identity)
         self.link.start()
 
     def refresh(self):
         while not self.events.empty():
             key, value = self.events.get_nowait()
-            if key == "pc_done":
+            if key == "keys":
+                keys, self.key_info, saved = value
+                if keys is not None:
+                    self.identities = keys
+                if saved:
+                    self.profile, self.address, self.method = saved["profile"], saved["address"], saved["method"]
+                    self.target, self.login, self.identity = saved["target"], saved["user"], saved["identity"]
+            elif key == "pc_done":
                 self.pc_busy = False
                 report, self.pc_result, cleared, self.ssh_missing = value
                 self.pc_items.update(report)
                 self.pc_checking = None
                 if cleared:
-                    self.profile, self.address, self.method, self.target, self.login = load_connection()
+                    self.profile, self.address, self.method, self.target, self.login, self.identity = load_connection()
+                    self.identities = []
+                    self.key_info = ""
                     self.revision += 1
                     self.input_method = GENERIC
                     self.mode = "auto"
@@ -577,7 +644,7 @@ class Window:
                 try:
                     pc_setup.save_connection(CONFIG, dict(profile=self.link.profile, address=self.link.address,
                                                           method=self.link.method, user=self.link.user,
-                                                          target=self.link.target))
+                                                          target=self.link.target, identity=self.link.identity_file))
                     self.pc_items.update(pc_setup.inspect_pc("connection"))
                 except OSError:
                     self.sf = self.sf + "（连接配置保存失败）"

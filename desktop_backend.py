@@ -16,7 +16,8 @@ from pathlib import Path
 
 from bridge import ControllerSession, PORT, pick_collection, query, serve_controller, setting_report
 from windows_hid import Puck, SdlHid, steam_sdl
-from frame_pairing import interactive_ssh, pairing_digest, ssh_tool
+from frame_pairing import (CLIENT_KEY, frame_host, interactive_ssh, pairing_digest, public_fingerprint,
+                           selected_key, ssh_profile, ssh_tool)
 from input_route import map_gamepad
 from frame.setup_frame import SF_LABELS
 
@@ -136,28 +137,96 @@ class ControllerWorker(threading.Thread):
                 self.stop_requested.wait(0.4)
 
 
-def ssh_args(profile, address, port):
+def ssh_args(profile, address, port, identity_file=""):
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", profile):
         raise ValueError("请填写有效的 SSH 别名或 user@host")
     args = [ssh_tool(), "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
             "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=7",
             "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
-    if address:
+    if identity_file:
+        # -i alone is additive. Resolve the alias once and isolate this connection
+        # from all other IdentityFile entries, even those in a Host * section.
+        key = selected_key(identity_file)
+        fields, _ = ssh_profile(profile)
+        if any(fields.get(k, "none") != "none" for k in ("proxycommand", "proxyjump")):
+            raise ValueError("代理连接请选「自动」，由现有 SSH 配置处理。")
+        host = fields["hostname"]
+        if not host or host.startswith("-"):
+            raise ValueError("SSH 配置中的主机名无效。")
+        args += ["-F", "none", "-o", "IdentitiesOnly=yes", "-o", "PreferredAuthentications=publickey",
+                 "-i", str(key), "-p", fields["port"], "-l", fields["user"]]
+        if address or fields.get("hostkeyalias"):
+            args += ["-o", "HostKeyAlias=" + (fields.get("hostkeyalias") or host)]
+        profile = host
+        if address:
+            import ipaddress
+            profile = str(ipaddress.ip_address(address))
+    elif address:
         import ipaddress
         try:
             ip = ipaddress.ip_address(address)
         except ValueError:
             raise ValueError("地址覆盖请填写头显的 IPv4 或 IPv6 地址") from None
         # Resolve the enrolled identity before overriding its network address.
-        config = subprocess.run([args[0], "-G", profile], capture_output=True,
-                                timeout=5, creationflags=subprocess.CREATE_NO_WINDOW, check=True)
-        fields = dict(line.split(" ", 1) for line in config.stdout.decode(errors="replace").splitlines()
-                      if " " in line)
+        fields, _ = ssh_profile(profile)
         key_alias = fields.get("hostkeyalias") or fields["hostname"]
         args += ["-o", f"HostKeyAlias={key_alias}", "-o", f"HostName={ip}"]
     if port is None:
         return args + ["-o", "ClearAllForwardings=yes", profile]
     return args + ["-R", f"127.0.0.1:{PORT}:127.0.0.1:{port}", profile]
+
+
+def check_authorization(settings, candidates):
+    """Verify one selected login. Never try a sequence of private key files."""
+    method = settings["method"]
+    choice = settings.get("identity", "")
+    if method == "password":
+        return ("idle", "密码登录"), "当前使用密码登录，未验证密钥。"
+    if method == "ssh":
+        args = ssh_args(settings["profile"], settings["address"], None, choice)
+        target = settings["profile"]
+    else:
+        target = frame_host(settings["target"])
+        user = settings["user"] or "steamos"
+        if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
+            raise ValueError("头显用户名无效。")
+        if not choice and not CLIENT_KEY.is_file():
+            return ("idle", "未选择密钥"), "可在「配置头显」选择已有密钥，或使用已有 SSH 配置。"
+        choice = choice or str(CLIENT_KEY)
+        args = [ssh_tool(), "-F", "none", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                "-o", "ClearAllForwardings=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=5",
+                "-i", str(selected_key(choice)), "-l", user, target]
+    # Collect public fingerprints only. A matching public key on disk alone
+    # is never enough to claim the current client can authenticate.
+    remote = """test "$(atomupd-manager tracked-variant)" = vr || exit 42
+echo FRAME_KEY_OK
+ssh-keygen -E sha256 -lf "$HOME/.ssh/authorized_keys" 2>/dev/null | awk '$2 ~ /^SHA256:/ {print $2}'"""
+    result = subprocess.run([args[0], "-v", "-o", "PreferredAuthentications=publickey",
+                             "-o", "UpdateHostKeys=no", *args[1:], remote],
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=12,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    # Parse in memory, never forward SSH diagnostics or public key material to logs.
+    trace = result.stderr.decode(errors="replace")
+    output = result.stdout.decode(errors="replace").splitlines()
+    if result.returncode or "FRAME_KEY_OK" not in output:
+        if "Permission denied" in trace:
+            return ("missing", "密钥登录失败"), "当前密钥未获授权或无法签名，请核对密钥和头显用户。"
+        if "Host key verification failed" in trace or "IDENTIFICATION HAS CHANGED" in trace:
+            return ("warn", "主机身份未确认"), "请先确认头显主机指纹，再重新检测。"
+        return ("warn", "无法验证"), "请确认头显在线、地址正确，且已启用 SSH。"
+    accepted = re.findall(r"^debug1: Server accepts key: (.+?) \S+ (SHA256:[A-Za-z0-9+/]+)", trace, re.M)
+    if not accepted or not re.search(r'Authenticated to .* using "publickey"', trace):
+        return ("idle", "未确认密钥"), "连接成功，但 SSH 未报告实际使用的公钥。"
+    desc, fingerprint = accepted[-1]
+    known = {value: Path(path).name for path in candidates if (value := public_fingerprint(path))}
+    name = Path(choice).name if choice else known.get(fingerprint)
+    if not name:
+        name = Path(desc).name if Path(desc).is_absolute() else "SSH 代理密钥"
+    others = sorted({known[fp] for fp in output if fp in known and fp != fingerprint})
+    detail = f"{target} · 已验证 {name} · {fingerprint[:19]}…"
+    if others:
+        detail += "\n头显另有授权公钥 · " + "、".join(others)
+    return ("ok", name), detail
 
 
 # This command runs directly over SSH. Do not stage the bridge even temporarily:
@@ -328,7 +397,7 @@ class FrameConnection(threading.Thread):
     CHOICES = {"sf_bridge", "sf_acl", "sf_app", "sf_pair"}
 
     def __init__(self, events, profile, address, port, method="ssh", target="", user="steamos",
-                 operation="connect", choices=None, item="all"):
+                 operation="connect", choices=None, item="all", identity_file=""):
         super().__init__(daemon=True)
         self.events = events
         self.profile, self.address, self.port = profile, address, port
@@ -339,6 +408,9 @@ class FrameConnection(threading.Thread):
                 or ("sf_pair" in self.choices and method != "devkit")):
             raise ValueError("无效的清理范围或连接方式")
         self.operation = operation
+        self.identity_file = identity_file if method != "password" else ""
+        if "sf_pair" in self.choices and self.identity_file and Path(self.identity_file) != CLIENT_KEY:
+            raise ValueError("只能撤销应用专用密钥的授权。")
         self.item = item
         self.report = None
         self.verified = False
@@ -357,12 +429,13 @@ class FrameConnection(threading.Thread):
         try:
             env = None
             if self.method == "ssh":
-                args = ssh_args(self.profile, self.address, self.port)
+                args = ssh_args(self.profile, self.address, self.port, self.identity_file)
             else:
                 auth_lifetime = tempfile.TemporaryDirectory(prefix="frame-puck-auth-")
                 args, env, self.user = interactive_ssh(
                     self.method, self.target, self.user, self.port, PORT, self.cancel,
-                    lambda msg: self.events.put(("auth", msg)), auth_lifetime.name, cleanup=self.operation != "connect")
+                    lambda msg: self.events.put(("auth", msg)), auth_lifetime.name, cleanup=self.operation != "connect",
+                    identity_file=self.identity_file)
             transport = args.copy()
             if self.operation == "verify":
                 payload = b""
