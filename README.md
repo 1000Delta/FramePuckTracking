@@ -1,0 +1,114 @@
+# PC Puck 直连与 Steam Frame 红外追踪
+
+Steam Controller (2026) 的 Puck 留在 Windows PC 上，Steam Input 照常从 Puck 收取按键。Windows 桥接程序从同一个 Puck 读取 IMU，并根据 Frame 的请求控制红外灯。头显运行带桥接支持的 Controller Utils v0.4.2，用内置相机和手柄 IMU 解算位姿，在头显本地显示手柄模型。
+
+桥接通过 SSH 反向端口转发，可以和 Steam Link 视频共用 Frame 的 6 GHz 直连或普通局域网。这里的端口只绑定在两端的 `127.0.0.1`。默认输入发往 PC，送往头显的报告仅保留 IMU 和时钟。位姿用于头显内的模型显示，当前没有 PC SteamVR 位姿驱动。
+
+## Windows 一体版
+
+双击 `FramePuckTracking.exe`。控制台、配置头显和 Steam Input 接收器采用 Windows 原生 XAML Islands，和本地桥接一起打包为单个 x64 桌面程序。PC 需要 Windows 10 2004 或更新版本、桌面 Steam 和 Windows OpenSSH 客户端，头显需要开启开发者模式。若之前手动运行旧版，请先退出旧的 SSH 转发和桥接。
+
+首次使用可直接打开 **配置头显**。在该页选择连接方式并连接。每次连接都会检查 Controller Utils v0.4.2、相机文件与输入设备权限，启动后还会验证控制接口。缺少组件时按提示点「安装并配置」，仅缺权限时点「配置设备权限」。在掩码框输入头显用户的 sudo 密码并点「授权并继续」。下方记录显示检查、执行和复检结果。重新打开软件后，连接头显即可重新检查。
+
+安装或修复 Controller Utils 需要头显能访问上游下载源，支持 SteamOS Stable 与 Beta，会重启头显 Steam 和 SteamVR。若已有其他版本，请先核对版本。设备权限按当前用户临时授予，头显重启或设备节点重建后可能需要重新授权。点「暂时跳过」可以先使用追踪，原生路由仍支持单次授权。
+
+1. 插入 Puck 并唤醒手柄。Steam Controller 区域显示设备状态和红外回读值。
+2. 在 Steam Frame 区域选择连接方式。「开发者模式主机配对」使用头显 IP 或主机名，在头显「设置 → 开发者 → 配对新主机」批准显示的 PC 名称后，即可用应用专用密钥重连。「输入密码连接」使用头显开发者设置中的用户密码，默认用户名为 `steamos`。在独立密码框中输入，每次连接单独验证。首次 SSH 登录会显示主机指纹供核对。已有密钥的用户可继续使用「已有 SSH 配置」。
+3. 日常定位选择「自动追踪」，在头显中启用追踪并完成对准。「红外常亮」将灯设为 50%，「关闭红外」设为 0%；两种手动模式均暂停光学追踪并保留 SSH 连接。也可在未连接头显时操作手柄红外灯。切回自动或退出时，程序尝试恢复手动操作前的亮度。
+4. 点「断开头显」可更换连接或重新连接。每次连接会加载 Win App 携带的头显组件，断开时停止本次追踪服务。
+
+连接后，Windows 窗口的 **Controller Utils** 区域会读取头显当前的追踪开关、追踪红外亮度和位置平滑时间。可以直接开关追踪、按 10% 调节亮度，或按 10 ms 调节平滑。自动追踪有活动会话时，可以点「重新对准朝向」校正手柄方向，或点「重新定位手柄」重新开始光学捕获。后者需要把手柄放进头显相机视野。按钮对应头显面板的 Realign 和 Restart Tracking，作用范围是手柄模型。PC 与头显使用同一份设置，通过已有 SSH 连接传递命令和回执。
+
+水平朝向偏了时，双手正常握住手柄，将它放在头显前方，让相机连续看见双手和红外灯。追踪程序会间歇采样双手朝向，与同一时刻的 IMU 姿态比较，逐步校正水平角度。遮挡期间使用 IMU。初始偏差很大或要指定正前方时，水平持握、看向手柄指向的方向，点「重新对准朝向」，并让双手继续留在视野内。下一次有效双手观测会登记本次对准的偏移。
+
+## 在 PC 和 Frame 之间切换手柄输入
+
+两种模式的端到端链路、双端状态回执、故障排查和系统变更记录见[手柄输入切换技术文档](docs/input-routing.md)。
+
+在控制台 **Steam Controller → 手柄输入** 右侧的下拉框选择设备身份。偏好会保存在本机，Windows 的「发往 Frame」和头显的 **Input to Frame** 都使用这项选择。要更换类型，先点「发往 PC」或 **Input to PC**，再选另一项。
+
+**原生 Steam Controller** 直接从活动 Puck 读取 HID 报告。Frame 通过临时回环 SSH 转发和 `/dev/uhid` 创建有线 SC 2026，Steam 可加载 Triton 布局。选择「自动追踪」、连接头显并唤醒手柄后即可发往 Frame。按提示在 Win App 的授权窗口输入头显用户的 sudo 密码；程序只提权打开设备，随后降权处理输入。保持 PC Steam 快捷方式在前台仅适用于下面的通用模式。原生模式期间 PC 游戏仍可能读到实体手柄。返回 PC 或退出应用时会释放原生设备和转发端口。
+
+**通用手柄（Steam Input）** 使用以下步骤。
+
+1. 将同一份 `FramePuckTracking.exe` 添加为 Steam 库的「非 Steam 游戏」，在快捷方式的控制器设置里启用 Steam Input 并使用「游戏手柄」布局。双击 EXE 启动连接管理窗口。程序读取当前账号为该快捷方式分配的 ID；如果 Steam 尚未写入快捷方式文件，从库中启动一次也可以登记。
+2. 连接头显，选择「自动追踪」，戴上头显并唤醒手柄。在 PC 窗口点「发往 Frame」，或在头显 Controller Utils 面板底部点 **Input to Frame**。PC 会通过 Steam 启动前台接收器。接收器读取 Steam Input 游戏手柄布局输出的 XInput 按键、摇杆和扳机，桥接同时保留 Puck 的专用输入和 IMU。Frame 为本地游戏提供 Linux 虚拟手柄 **Frame Puck Gamepad**。
+3. 在头显点 **Input to PC** 或在接收器点「返回 PC」可结束转发。接收器失焦时暂停发送按键，回到前台后继续。头显短暂丢失姿态或手柄采样时会释放按键，恢复后继续使用同一个虚拟手柄。关闭接收器或断开连接会结束本次路由。检测到多个 XInput 手柄时，在 Steam Controller 上按一次 A，或在接收器里选择对应槽位。
+4. 这是 Steam 前台布局的切换。直接读取物理 HID、在后台轮询全局手柄的 PC 软件，以及把头显手柄再次送回 PC 的串流软件，仍可能收到输入。Frame 虚拟手柄提供标准游戏手柄控制和额外按钮；触控板连续坐标及 IMU 随桥接报告供 Controller Utils 使用，游戏震动回传尚未实现。
+
+### Windows 构建与 GitHub Releases
+
+在 [GitHub Actions](https://github.com/1000Delta/FramePuckTracking/actions/workflows/package.yml) 选择 **Package Windows desktop → Run workflow**。推送到 main、推送 `v*` 标签和拉取请求也会触发构建。Linux ARM64 作业先从固定上游提交编译头显组件，Windows x64 作业再测试并打包。下载 **FramePuckTracking-windows-x64**，解压后用 `Get-FileHash .\FramePuckTracking.exe` 核对同目录的 SHA-256 校验文件。
+
+准备 Visual Studio 2022 的 C++ 桌面工具、Windows SDK 10.0.19041 或更新版本、PowerShell 7、x64 Python 和 PyInstaller。先把头显构建结果放到 `build/controller-utils-pc-puck-arm64`，保留 `build/controller-utils-v0.4.2` 下的相机脚本、安装包验证脚本和许可文件。关闭旧版后，在项目目录执行 `pwsh -File .\build-windows.ps1`。脚本编译 C++/WinRT 界面，再将 XAML、桥接和头显组件打包到 `dist/FramePuckTracking.exe`。
+
+GitHub Releases 可直接分发该 EXE。用户把文件放在固定路径，升级时覆盖同名程序即可保留 Steam 快捷方式。运行桌面版无需注册应用包或导入开发者证书。下载的新文件仍可能出现 SmartScreen 提示。面向公众发布时可用受信任的代码签名服务签署最终 EXE，再计算校验和并上传。[微软 SmartScreen 声誉说明](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)
+
+## 1. 检查 PC 端（命令行）
+
+需要 Windows、与系统架构一致的 Python 3.10 或更新版本以及桌面 Steam。程序调用 Steam 随附的 `SDL3.dll`。如果 Steam 安装路径没有自动找到，可用 `--sdl` 指定 DLL。
+
+把 Puck 插在 PC 上，按 Steam 键唤醒手柄。确认手柄状态灯为白色后，在 PowerShell 运行下面的探针。
+
+```powershell
+cd .\FramePuckTracking
+python .\bridge.py list
+python .\bridge.py probe --seconds 3
+```
+
+`list` 显示 Puck 的 HID 槽位。`probe` 读取序列号、点亮并回读红外灯亮度，再检查 IMU 时间戳是否更新。退出时尝试恢复原红外灯亮度和探针启用的 IMU 状态。用 `--path` 可以从 `list` 的输出指定某个 HID 槽位，适用于同时有多个手柄经 Puck 连接的情况。测试时可打开 Steam 的手柄输入测试，确认操作仍能到达 PC。
+
+## 2. 准备 Frame 端
+
+在 Frame 上安装 [Controller Utils v0.4.2](https://github.com/kallupx/controller-utils/releases/tag/v0.4.2)。改版复用这一版本的相机组件和资源。如果解压后的目录里已有 `build/controller-utils-pc-puck`，就可以把 ARM64 文件与启动脚本直接传到 Frame。
+
+```powershell
+scp .\run-frame.sh .\build\controller-utils-pc-puck frame:~/
+```
+
+从源码构建时，`build-frame.sh` 固定到上游提交 `0505d0942c9df5bdcf15b112fc1ce046d3af72cc`。Ubuntu 24.04 ARM64 与上游发布使用的环境一致，需要 Git、G++、Make、Python 3、`pkg-config` 以及 json-c、OpenSSL、libcurl、libsystemd、Boost、EGL、OpenGL、Cairo 和 Fontconfig 的开发包。可以在已有工具链的 Frame 上构建，也可在兼容环境构建后把二进制传到 Frame。若已有上游 Git 仓库，可将它的路径作为 `build-frame.sh` 的参数。
+
+```sh
+cd ~/FramePuckTracking
+sh ./build-frame.sh
+```
+
+## 3. 通过串流使用的网络启动
+
+PC 上开一个 PowerShell 窗口运行桥接，保持它打开。
+
+```powershell
+python .\bridge.py serve
+```
+
+在第二个窗口使用已配置的 `frame` SSH 别名。保持 SSH 窗口打开。
+
+```powershell
+ssh -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -R 127.0.0.1:28164:127.0.0.1:28164 frame
+```
+
+若要复用 6 GHz 专用无线链路，用下面这条命令替代上一条。按现场读数填写两端的直连 IPv4 地址。`-b` 选择 PC 的直连网卡地址，`HostName` 指向头显的直连接口。
+
+```powershell
+$pcDirect = Read-Host 'PC 直连接口 IPv4'
+$frameDirect = Read-Host 'Frame 直连接口 IPv4'
+ssh -b $pcDirect -o "HostName=$frameDirect" -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -R 127.0.0.1:28164:127.0.0.1:28164 frame
+```
+
+在 Frame 的 SteamVR 菜单中退出原版 Controller Utils，再从 Frame 的桌面终端启动改版。脚本把 ARM64 文件放到 Controller Utils 的应用目录，以 `controller-utils-pc-puck` 单独启动。如果按第 2 步把二进制和脚本传到了头显用户目录，运行下面的命令。
+
+```sh
+sh ~/run-frame.sh ~/controller-utils-pc-puck
+```
+
+在 Controller Utils 中开启 **Enable tracking**，戴上头显，按界面提示把手柄拿到相机前完成对准。移动手柄检查头显里的 3D 模型，同时检查 PC 的游戏是否仍收到按钮输入。退出改版即可从原来的应用入口启动蓝牙版。如果修改后安装了别的 Controller Utils 版本，请使用对应版本的追踪组件重新适配。
+
+## 本地验证
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+测试覆盖 Windows 补齐的 HID 报告、TCP 分帧、设置范围限制、转发时剥离按钮，以及断线后恢复控制器状态。实机验收应检查头显模型前后移动、遮挡后恢复和 Steam Input 按键输入三项。
+
+Frame 端补丁基于 [Controller Utils](https://github.com/kallupx/controller-utils/tree/v0.4.2)，上游代码许可见 [UPSTREAM-LICENSE](UPSTREAM-LICENSE)。

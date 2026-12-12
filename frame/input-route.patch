@@ -1,0 +1,106 @@
+--- a/src/app/application.cpp
++++ b/src/app/application.cpp
+@@ -1,4 +1,5 @@
+ #include "application.h"
++#include "input_route.h"
+ #include "platform/linux/error.h"
+ #include "platform/linux/resource.h"
+ #include <algorithm>
+@@ -117,6 +118,10 @@
+ 
+ bool Application::action(json_object *event) {
+     const auto name = json::string(json::field(event, "action"));
++    if (name == "route_pc" || name == "route_frame") {
++        route::request(name == "route_frame");
++        return false;
++    }
+     if (name == "quit")
+         running_ = false;
+     else if (name == "toggle") {
+--- a/src/ui/dashboard.h
++++ b/src/ui/dashboard.h
+@@ -5,6 +5,7 @@
+ #include <fontconfig/fontconfig.h>
+ #include "button_glyphs.h"
+ #include "ui/messages.h"
++#include "app/input_route.h"
+ 
+ struct Dashboard {
+     static constexpr int width = 1200, height = 800;
+@@ -98,6 +99,8 @@
+     bool confirm_binding_reset = false, capture_pending = false;
+     size_t active_slot = 0;
+     cairo_surface_t *artwork = nullptr;
++    const bool puck_bridge = std::getenv("CONTROLLER_UTILS_PC_PUCK") != nullptr;
++    ct::route::State last_route = ct::route::PC;
+     const char *hovered = nullptr;
+     const char *pressed = nullptr;
+     std::string status = "Waiting for controller";
+@@ -135,6 +138,8 @@
+         {16, 212, 224, 64, -1, Navigation, "controls_tab", "Controls"},
+         {16, 284, 224, 64, -1, Navigation, "bindings_tab", "Bindings"},
+         {16, 356, 224, 64, -1, Navigation, "app_tab", "App"},
++        {280, 740, 188, 44, -1, Action, "route_pc", "Input to PC"},
++        {480, 740, 210, 44, -1, Action, "route_frame", "Input to Frame"},
+         {976, 740, 200, 44, -1, Action, "quit", "Exit app"}};
+     explicit Dashboard(vr::IVROverlay *overlay, ct::ui::EventSink events,
+                        const std::filesystem::path &root = {})
+@@ -472,6 +477,8 @@
+     }
+     bool button_visible(const Button &button) const {
+         const std::string_view action = button.action;
++        if (action == "route_pc" || action == "route_frame")
++            return puck_bridge;
+         if (action == "automatic_updates")
+             return bool(update);
+         if (action == "check_updates" || action == "apply_update")
+@@ -1212,8 +1219,14 @@
+         paint_scrollbar(c);
+ 
+         rectangle(c, 256, footer_y, width - 256, 1, 0x3d4450);
+-        centered(c, content_x, footer_y, 640, height - footer_y, "Steam Controller for Steam Frame",
+-                 20, 0x8b929a, true);
++        if (puck_bridge) {
++            static constexpr const char *labels[] = {"PC", "Switching...", "Frame", "Returning...",
++                                                     "Check PC input", "Gamepad unavailable", "Frame (Steam Controller)"};
++            centered(c, 700, footer_y, 262, height - footer_y, labels[last_route], 20, 0x8b929a, true);
++        } else {
++            centered(c, content_x, footer_y, 640, height - footer_y, "Steam Controller for Steam Frame",
++                     20, 0x8b929a, true);
++        }
+         centered(c, padding, footer_y, 208, height - footer_y, app_version, 18, 0x8b929a, true);
+         for (const auto &b : buttons)
+             if (b.page == -1)
+@@ -1241,6 +1254,9 @@
+                 icon_ready = true;
+             }
+         }
++        const auto current_route = ct::route::state.load();
++        dirty |= current_route != last_route;
++        last_route = current_route;
+         if (!head_valid || (!dirty && submitted))
+             return;
+         auto image = paint();
+--- a/src/ui/renderer.cpp
++++ b/src/ui/renderer.cpp
+@@ -1,2 +1,3 @@
+ #define GL_GLEXT_PROTOTYPES 1
++#include "app/input_route.h"
+ #include <EGL/egl.h>
+--- a/src/app/runner.cpp
++++ b/src/app/runner.cpp
+@@ -1,5 +1,6 @@
+ #include "runner.h"
+ #include "desktop_control.h"
++#include "input_route.h"
+ #include <exception>
+ 
+ namespace ct {
+@@ -21,6 +22,7 @@
+             const auto awake = bool(runtime.head_pose());
+             const auto reports = reader.poll(awake);
+             application.step(awake, reader.connected(), reports);
++            ct::route::tick(reader.connected(), reports);
+             desktop.poll(application);
+             sleep_for(application.cadence());
+         }

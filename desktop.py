@@ -1,0 +1,428 @@
+import ctypes
+import json
+import os
+import queue
+import sys
+import time
+from pathlib import Path
+
+from desktop_backend import ControllerWorker, FrameConnection
+from input_route import InputLease, receiver, shortcut_id
+from native_route import NativeRoute
+
+
+CONFIG = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "FramePuckTracking" / "connection.json"
+METHODS = {"devkit": "开发者模式主机配对", "password": "输入密码连接", "ssh": "已有 SSH 配置"}
+GENERIC = "通用手柄（Steam Input）"
+NATIVE = "原生 Steam Controller"
+INPUT_PREF = CONFIG.with_name("input-device.json")
+
+
+def load_connection():
+    try:
+        data = json.loads(CONFIG.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and all(isinstance(data.get(k), str) for k in ("profile", "address")):
+            method = data.get("method", "ssh")
+            return (data["profile"], data["address"], method if isinstance(method, str) and method in METHODS else "ssh",
+                    data.get("target") or data["address"] or "frame.local", data.get("user") or "steamos")
+    except (OSError, ValueError):
+        pass
+    return "frame", "", "devkit", "frame.local", "steamos"
+
+
+def device_text(message):
+    if "No matching Puck" in message:
+        return "未检测到 Puck，请将接收器插入 PC。"
+    if "no controller is sending" in message:
+        return "已检测到 Puck，按 Steam 键唤醒手柄。"
+    return message
+
+
+def connection_error(message):
+    if "remote port forwarding failed" in message:
+        return "头显转发端口已被占用。请关闭旧版 SSH 转发，再点连接。"
+    if "Host key verification failed" in message:
+        return "主机密钥验证失败。请先在 Windows OpenSSH 中核对并信任这台头显。"
+    if "Permission denied" in message:
+        return "SSH 连接被拒绝，请检查网络权限、SSH 用户和密钥。"
+    return message
+
+
+class Window:
+    """Controller and connection state for the native XAML control panel."""
+
+    def __init__(self):
+        self.profile, self.address, self.method, self.target, self.login = load_connection()
+        self.mode = "auto"
+        self.sc = "正在检测 Puck…"
+        self.sf = "未连接"
+        self.settings = "连接头显后可用"
+        self.feedback = ""
+        self.route_message = ""
+        self.setup_status = "连接头显后自动检查组件和设备权限。"
+        self.log = []
+        self.open_setup = False
+        self.events = queue.Queue()
+        self.worker = ControllerWorker(self.events)
+        self.link = self.port = self.control_state = None
+        self.route = self.route_ack = self.lease = self.native = None
+        self.closing = self.control_busy = self.skipped = False
+        self.phase = "offline"
+        self.reconnect = "--connect" in sys.argv
+        try:
+            native = json.loads(INPUT_PREF.read_text(encoding="utf-8")) == "native"
+        except (OSError, ValueError):
+            native = False
+        self.input_method = NATIVE if native else GENERIC
+        self.worker.start()
+
+    def record(self, text):
+        self.log.append(time.strftime("%H:%M:%S  ") + text[:800])
+        self.log = self.log[-40:]
+
+    def setup_state(self, phase):
+        self.phase = phase
+        message = {
+            "login": "正在连接并上传检查组件…",
+            "checking": "正在检查头显环境…",
+            "install": "需要安装或修复 Controller Utils v0.4.2。安装会重启头显的 Steam 和 SteamVR，并配置相机、输入服务和设备规则。",
+            "access": "设备权限不足。配置将按需加载输入模块，并为当前用户授权到设备节点重建或头显重启为止。",
+            "blocked": "当前版本无法自动配置。请查看执行记录，处理后重新检查。",
+            "password": "请输入当前头显用户的 sudo 密码。密码仅用于本次操作。",
+            "working": "正在执行，请查看下方记录…",
+            "starting": "正在启动追踪服务并验证控制接口…",
+            "ready": "追踪服务和控制接口可用。" if self.skipped else "检查通过，追踪服务和控制接口可用。",
+            "offline": "已断开，下次连接将重新检查。"
+        }[phase]
+        self.setup_status = message
+        if phase in ("install", "access", "blocked", "password"):
+            self.open_setup = True
+            self.sf = "等待 sudo 授权" if phase == "password" else "需要配置头显"
+        elif phase == "ready" and self.skipped:
+            self.setup_status = "已跳过设备授权。若要配置全部输入功能，请重连并检查。"
+        elif phase != "offline":
+            self.sf = message
+        self.record(self.setup_status)
+
+    def setup_action(self, action, password):
+        if not self.link or self.link.cancel.is_set():
+            return
+        if self.phase == "ready" and action == "check":
+            self.reconnect = True
+            self.toggle()
+            return
+        if self.phase == "password":
+            if action not in ("authorize", "skip"):
+                return
+            if action == "authorize" and (not password or any(c in password for c in "\r\n\0")):
+                self.setup_status = "请输入有效的 sudo 密码。"
+                return
+            action = "" if action == "skip" else password
+        elif self.phase not in ("install", "access", "blocked"):
+            return
+        elif action == "skip":
+            self.skipped = True
+        self.setup_state("working")
+        self.link.setup_actions.put(action)
+
+    def change_mode(self):
+        mode = self.mode
+        self.worker.mode = mode
+        if mode != "auto" and self.link and self.route in ("preparing", "frame", "native_frame"):
+            self.link.commands.put("route_pc")
+            self.stop_route()
+        self.sc = "正在读取手柄状态…" if mode == "auto" else "正在设置红外灯…"
+
+
+    def save_input_method(self):
+        value = "native" if self.input_method == NATIVE else "generic"
+        try:
+            INPUT_PREF.parent.mkdir(parents=True, exist_ok=True)
+            tmp = INPUT_PREF.with_suffix(".tmp")
+            tmp.write_text(json.dumps(value), encoding="utf-8")
+            tmp.replace(INPUT_PREF)
+            self.feedback = ("选择「发往 Frame」后生效。" if value == "generic" else
+                              "发往 Frame 时按提示授权。原生模式下 PC 软件仍可能读取实体手柄。")
+        except OSError:
+            self.feedback = "本次选择已生效，偏好保存失败。"
+
+    def picker_locked(self):
+        active = self.route in ("preparing", "returning", "frame", "native_frame")
+        return self.control_busy or self.native is not None or active
+
+    def snapshot(self):
+        locked = self.picker_locked()
+        enabled, live, light, smooth = self.control_state or (False, False, 0, 0)
+        can = self.control_state is not None and not self.control_busy
+        can_route = can and self.route is not None
+        opening, self.open_setup = self.open_setup, False
+        busy = self.phase in ("working", "checking", "starting", "login")
+        return dict(sc=self.sc, sf=self.sf, phase=self.phase, busy=busy,
+                    profile=self.profile, address=self.address, method=self.method,
+                    target=self.target, user=self.login, mode=self.mode,
+                    native=self.input_method == NATIVE, picker=not locked,
+                    connect=self.port is not None and not (self.link and self.link.cancel.is_set()),
+                    settings=self.settings, feedback=self.feedback, route=self.route_message or "当前：PC",
+                    route_pc=can_route and self.route not in ("pc", "returning"),
+                    route_frame=can_route and self.mode == "auto" and not locked and self.lease is None,
+                    tracking=can, enabled=enabled, align=can and enabled and live and self.mode == "auto",
+                    light=f"{light}%" if self.control_state else "—",
+                    smooth=f"{smooth} ms" if self.control_state else "—",
+                    brightness_down=can and light > 0, brightness_up=can and light < 100,
+                    smoothing_down=can and smooth > 0, smoothing_up=can and smooth < 150,
+                    setup=self.setup_status, showSetup=opening, log="\n".join(self.log)[-6000:])
+
+    def dispatch(self, request):
+        action = request.get("action")
+        if action == "connect" and self.port and not self.link:
+            self.method = request["method"]
+            self.profile, self.address = request["profile"], request["address"]
+            self.target, self.login = request["target"], request["user"]
+            self.toggle()
+        elif action == "disconnect" and self.link:
+            self.toggle()
+        elif action in ("configure", "check", "skip", "authorize"):
+            self.setup_action(action, request.get("password", ""))
+        elif action in ("auto", "on", "off"):
+            self.mode = action
+            self.change_mode()
+        elif action in ("generic", "native") and not self.picker_locked():
+            self.input_method = NATIVE if action == "native" else GENERIC
+            self.save_input_method()
+        elif action in ("tracking", "recenter", "acquire", "route_pc", "route_frame",
+                        "brightness_up", "brightness_down", "smoothing_up", "smoothing_down"):
+            self.send_control(action)
+
+    def send_control(self, command):
+        if not self.link or self.link.cancel.is_set() or self.control_busy or not self.control_state:
+            return
+        if command == "tracking":
+            command = "disable" if self.control_state[0] else "enable"
+        self.control_busy = True
+        self.feedback = "等待头显确认…"
+
+        self.link.commands.put(command)
+
+    def control_reply(self, command, fields):
+        if command not in ("status","route_error","route_active","route_native_active","route_restored"):
+            self.control_busy = False
+        if (len(fields) in (5, 6) and fields[0] in ("ok", "inactive")
+                and fields[1] in ("0", "1") and fields[2] in ("0", "1")
+                and fields[3].isdigit() and fields[4].isdigit()):
+            enabled, live = fields[1] == "1", fields[2] == "1"
+            light, smooth = int(fields[3]), int(fields[4])
+            self.control_state = (enabled, live, light, smooth)
+            state = ("追踪会话已连接" if live else "等待追踪会话") if enabled else "追踪已关闭"
+            self.settings = state
+            next_route = fields[5] if len(fields) == 6 else None
+            if self.route != next_route:
+                self.route_ack = None
+                if next_route == "pc" and self.route == "returning":
+                    self.feedback = "已返回 PC，可以更换 Frame 手柄类型。"
+            self.route = next_route
+            if fields[0] == "inactive":
+                self.feedback = "当前没有追踪会话。请戴上头显、唤醒手柄并选择自动追踪。"
+            elif command != "status" and not command.startswith("route_"):
+                self.feedback = {"recenter": "已请求重新对准。请水平持握，让手柄朝向正前方。",
+                                   "acquire": "已开始重新定位。请将手柄置于相机视野内，按头显提示操作。"
+                                   }.get(command, "头显已确认设置。")
+        elif command == "status" and self.route in ("frame", "native_frame", "preparing"):
+            self.settings = "等待头显状态更新…"
+        else:
+            self.control_state = None
+            self.route = None
+            self.stop_route()
+            self.settings = "控制接口暂无响应。请确认头显运行的是此版本的追踪程序。"
+            if command != "status":
+                self.feedback = "未收到操作确认。"
+
+
+    def stop_route(self):
+        if self.native:
+            self.native.cancel.set()
+            if not self.native.is_alive():
+                self.native = None
+
+        self.worker.input_receiver = None
+        self.worker.forward_slot = None
+        if self.lease:
+            self.lease.close()
+            self.lease = None
+
+    def sync_route(self):
+        state = self.route
+        if not self.link or self.link.cancel.is_set() or self.closing:
+            self.stop_route()
+            return
+        if state not in ("preparing", "frame", "native_frame"):
+            self.stop_route()
+        now = time.monotonic()
+        if self.lease:
+            self.lease.heartbeat(self.worker.a_pressed_at)
+        if state == "preparing" and not self.route_ack:
+            try:
+                if self.input_method == NATIVE:
+                    if not self.native:
+                        if not self.link.native_context:
+                            raise OSError("请重新连接头显以加载原生手柄组件。")
+                        if self.mode != "auto":
+                            raise OSError("请先选择自动追踪。")
+                        slot = self.worker.sample_slot if now - self.worker.sample_time < 2 else None
+                        self.native = NativeRoute(self.link.native_context, slot)
+                        self.native.start()
+                        self.feedback = "正在连接原生手柄，请在授权窗口输入头显密码（如有提示）。"
+                    if not self.native.is_alive():
+                        raise OSError(self.native.error or "原生连接结束，请重试。")
+                    if self.native.ready.is_set():
+                        self.route_ack = "route_native_active"
+                elif not self.lease:
+                    if now - self.worker.sample_time > 2 or self.mode != "auto":
+                        raise OSError("请戴上头显、唤醒手柄并选择自动追踪，再切到 Frame。")
+                    self.lease_slot = self.worker.sample_slot
+                    self.lease = InputLease()
+                if self.lease and self.lease.error:
+                    raise OSError(self.lease.error)
+                if self.lease and self.lease.sample() is not None:
+                    self.route_ack = "route_active"
+                elif self.lease and now - self.lease.started > 65:
+                    raise OSError("Steam 接收器启动超时，请检查 Steam 是否正在运行。")
+            except (OSError, ValueError) as error:
+                self.feedback = str(error)
+                self.stop_route()
+                self.route_ack = "route_error"
+            if self.route_ack:
+                self.link.commands.put(self.route_ack)
+        elif state == "native_frame":
+            if not self.native or not self.native.is_alive():
+                if self.route_ack != "route_pc":
+                    self.feedback = (self.native.error if self.native else None) or "原生手柄已断开。"
+                    self.route_ack = "route_pc"
+                    self.link.commands.put("route_pc")
+            elif self.route_ack != "route_pc":
+                self.feedback = "Frame 正在接收原生 HID 输入。返回 PC 后可更换手柄类型。"
+        elif state == "frame":
+            if self.lease and not self.lease.error and self.lease.receiver_alive():
+                self.worker.forward_slot = self.lease_slot
+                self.worker.input_receiver = self.lease
+            elif self.route_ack != "route_pc":
+                self.feedback = (self.lease.error if self.lease else None) or "输入流已中断，正在返回 PC。"
+                self.stop_route()
+                self.route_ack = "route_pc"
+                self.link.commands.put("route_pc")
+        elif state == "returning" and not self.native and self.route_ack != "route_restored":
+            self.route_ack = "route_restored"
+            self.link.commands.put(self.route_ack)
+        label = {None: "", "pc": "当前：PC", "frame": "当前：Frame", "preparing": "等待接收器 · 可按 A 识别",
+                 "returning": "正在恢复 PC…", "unavailable": "切换失败", "no_gamepad": "头显输入不可用"}
+        label["native_frame"] = "当前：Frame · 原生 SC"
+        if state == "preparing" and self.input_method == NATIVE:
+            label["preparing"] = "正在连接原生 SC…"
+        self.route_message = label.get(state, "")
+
+    def toggle(self):
+        if self.link:
+            self.stop_route()
+            self.control_state = None
+            self.sf = "正在断开…"
+            self.link.cancel.set()
+            return
+        self.skipped = False
+        self.setup_state("login")
+        self.link = FrameConnection(self.events, self.profile.strip(), self.address.strip(), self.port,
+                                    self.method, self.target.strip(), self.login.strip() or "steamos")
+        self.link.start()
+
+    def refresh(self):
+        while not self.events.empty():
+            key, value = self.events.get_nowait()
+            if key == "sc":
+                self.sc = device_text(value)
+            elif key == "port":
+                self.port = value
+            elif key == "auth" and self.link and not self.link.cancel.is_set():
+                self.sf = value
+                self.record(value)
+            elif key == "setup" and self.link and not self.link.cancel.is_set():
+                self.setup_state(value)
+            elif key == "log":
+                self.record(value)
+            elif key == "connected" and self.link and not self.link.cancel.is_set():
+                self.setup_state("ready")
+                self.sf = f"已连接 {value}  ·  头显追踪程序已运行"
+
+                self.settings = "正在读取头显设置…"
+                try:
+                    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+                    temporary = CONFIG.with_suffix(".tmp")
+                    temporary.write_text(json.dumps({"profile": self.link.profile, "address": self.link.address,
+                                                     "method": self.link.method, "user": self.link.user,
+                                                     "target": self.link.target}),
+                                         encoding="utf-8")
+                    temporary.replace(CONFIG)
+                except OSError:
+                    self.sf = self.sf + "（连接配置保存失败）"
+            elif key == "control" and self.link and not self.link.cancel.is_set():
+                self.control_reply(*value)
+            elif key == "disconnected":
+                self.setup_state("offline")
+                self.link = None
+                self.route = self.route_ack = None
+                self.route_message = ""
+                self.stop_route()
+                self.control_state = None
+                self.control_busy = False
+                self.settings = "连接头显后可用"
+                self.feedback = ""
+
+                self.sf = "未连接"
+                if value:
+                    reason = connection_error(value)
+                    if self.method == "password" and "Permission denied (" in value:
+                        reason = "密码登录失败，请检查头显用户名和开发者模式密码。"
+                    self.sf = "已断开 · " + reason
+                    self.setup_status = "连接或启动失败，请查看执行记录。"
+                    self.record(reason)
+                    self.open_setup = True
+        if self.reconnect and self.port and not self.link and not self.closing:
+            self.reconnect = False
+            self.toggle()
+        self.sync_route()
+
+    def close(self):
+        self.closing = True
+        if self.link:
+            self.link.cancel.set()
+        self.worker.stop_requested.set()
+        self.stop_route()
+        while self.link or self.worker.is_alive() or self.native:
+            self.refresh()
+            time.sleep(.05)
+
+
+
+def main():
+    from xaml_host import run
+    if getattr(sys, "frozen", False) and (game := shortcut_id()):
+        receiver(game)
+        return
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    kernel.CreateMutexW.restype = ctypes.c_void_p
+    mutex = kernel.CreateMutexW(None, False, "Local\\FramePuckTracking.Desktop")
+    if mutex and ctypes.get_last_error() == 183:
+        ctypes.windll.user32.MessageBoxW(None, "控制窗口已经打开。", "Frame Puck Tracking", 0x40)
+        return
+    app = Window()
+    try:
+        def tick(request):
+            if request:
+                app.dispatch(request)
+            app.refresh()
+            return app.snapshot()
+        run(tick)
+    finally:
+        app.close()
+
+
+if __name__ == "__main__":
+    main()

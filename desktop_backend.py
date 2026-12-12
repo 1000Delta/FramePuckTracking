@@ -1,0 +1,385 @@
+import io
+import os
+import queue
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+from bridge import ControllerSession, PORT, pick_collection, query, serve_controller, setting_report
+from windows_hid import Puck, SdlHid, steam_sdl
+from frame_pairing import interactive_ssh
+from input_route import map_gamepad
+
+
+def brightness(session):
+    reply = query(session, 0x89, (0x24, 0, 0))
+    if reply[:4] != bytes((1, 0x89, 3, 0x24)) or reply[4] > 100 or reply[5]:
+        raise OSError("手柄返回的红外亮度无效")
+    return reply[4]
+
+
+def set_manual(session, mode):
+    original = brightness(session)
+    level = {"on": 50, "off": 0}[mode]
+    if original != level:
+        session.write(setting_report(0x24, level))
+    if brightness(session) != level:
+        raise OSError("手柄未确认请求的亮度")
+    return level
+
+
+class ControllerWorker(threading.Thread):
+    def __init__(self, events):
+        super().__init__(daemon=True)
+        self.events = events
+        self.stop_requested = threading.Event()
+        self.mode = "auto"
+        self.sample_slot = None
+        self.sample_time = 0.
+        self.forward_slot = None
+        self.input_receiver = None
+        self.a_down = False
+        self.a_pressed_at = 0.
+        self.port = None
+
+    def publish(self, key, value):
+        self.events.put((key, value))
+
+    def run(self):
+        try:
+            with socket.create_server(("127.0.0.1", 0), backlog=1) as listener:
+                listener.settimeout(0.2)
+                self.port = listener.getsockname()[1]
+                self.publish("port", self.port)
+                while not self.stop_requested.is_set():
+                    try:
+                        with SdlHid(steam_sdl()) as api:
+                            self.manage(api, listener)
+                    except (OSError, AttributeError) as error:
+                        self.publish("sc", str(error))
+                        self.stop_requested.wait(2)
+        except OSError as error:
+            self.publish("sc", str(error))
+
+    def manage(self, api, listener):
+        next_probe = 0
+        active_path = None
+        def open_puck():
+            nonlocal active_path
+            active_path = pick_collection(api, None)
+            return Puck(api, active_path)
+
+        def routed_report(report):
+            self.sample_slot = active_path
+            self.sample_time = time.monotonic()
+            down = bool(report[2] & 1)
+            if down and not self.a_down:
+                self.a_pressed_at = self.sample_time
+            self.a_down = down
+            receiver = self.input_receiver
+            if receiver and self.forward_slot == active_path:
+                try:
+                    sample = receiver.sample()
+                except ValueError:  # Desktop closed the mapping during a handoff.
+                    return None
+                if sample is not None:
+                    return map_gamepad(report, sample)
+            return None
+
+        while not self.stop_requested.is_set():
+            mode = self.mode
+            try:
+                if mode != "auto":
+                    with open_puck() as device, ControllerSession(device) as session:
+                        value = set_manual(session, mode)
+                        self.publish("sc", f"已连接  ·  红外亮度 {value}%")
+                        # Reject tracking handshakes while the user owns the LED.
+                        while self.mode == mode and not self.stop_requested.is_set():
+                            try:
+                                client, _ = listener.accept()
+                                client.close()
+                            except TimeoutError:
+                                pass
+                            if not session.read(100):
+                                if brightness(session) != value:
+                                    raise OSError("手柄亮度发生变化，请检查手柄连接")
+                    next_probe = 0
+                    continue
+                try:
+                    client, _ = listener.accept()
+                except TimeoutError:
+                    if time.monotonic() >= next_probe:
+                        next_probe = time.monotonic() + 3
+                        with open_puck() as device, ControllerSession(device) as session:
+                            value = brightness(session)
+                            self.publish("sc", f"已连接  ·  红外亮度 {value}%")
+                    continue
+                with client:
+                    serve_controller(client, open_puck,
+                                     lambda: self.mode == "auto" and not self.stop_requested.is_set(),
+                                     lambda: self.publish("sc", "已连接  ·  Frame 正在读取手柄数据"),
+                                     lambda v: self.publish("sc", f"Frame 控制中  ·  红外回读 {v}%"),
+                                     routed_report)
+                next_probe = 0
+            except (OSError, EOFError, ValueError) as error:
+                self.publish("sc", str(error))
+                self.stop_requested.wait(0.4)
+
+
+def ssh_args(profile, address, port):
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", profile):
+        raise ValueError("请填写有效的 SSH 别名或 user@host")
+    args = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=7",
+            "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
+    if address:
+        import ipaddress
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            raise ValueError("地址覆盖请填写头显的 IPv4 或 IPv6 地址") from None
+        # Resolve the enrolled identity before overriding its network address.
+        config = subprocess.run(["ssh", "-G", profile], capture_output=True,
+                                timeout=5, creationflags=subprocess.CREATE_NO_WINDOW, check=True)
+        fields = dict(line.split(" ", 1) for line in config.stdout.decode(errors="replace").splitlines()
+                      if " " in line)
+        key_alias = fields.get("hostkeyalias") or fields["hostname"]
+        args += ["-o", f"HostKeyAlias={key_alias}", "-o", f"HostName={ip}"]
+    return args + ["-R", f"127.0.0.1:{PORT}:127.0.0.1:{port}", profile]
+
+
+def frame_payload():
+    root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        tar.add(root / "run-frame.sh", arcname="run-frame.sh")
+        tar.add(root / "frame/control_client.py", arcname="control_client.py")
+        tar.add(root / "frame/setup_frame.py", arcname="setup_frame.py")
+        tar.add(root / "build/controller-utils-v0.4.2/packaging/bootstrap.py", arcname="bootstrap.py")
+        tar.add(root / "frame/native_probe.py", arcname="native_hid.py")
+        tar.add(root / "frame/puck_camera_runtime.py", arcname="puck_camera_runtime.py")
+        for name in ("frame_camera_worker.py", "frame_palm_bootstrap.py"):
+            tar.add(root / "build/controller-utils-v0.4.2/tools" / name, arcname=name)
+        tar.add(root / "build/controller-utils-pc-puck-arm64", arcname="controller-utils-pc-puck-arm64")
+    return archive.getvalue()
+
+
+REMOTE = r'''
+set -eu
+unit=frame-puck-live.service
+dir="$HOME/.local/share/frame-puck-tracking"
+mkdir -p "$dir"
+stage=$(mktemp -d "$dir/session.XXXXXX")
+invocation=
+cleanup() {
+    if [ -n "$invocation" ] && [ "$(systemctl --user show "$unit" -p InvocationID --value)" = "$invocation" ]; then
+        systemctl --user stop "$unit" || true
+    fi
+    rm -f "$stage/bundle" "$stage/run-frame.sh" "$stage/controller-utils-pc-puck-arm64" "$stage/control_client.py" "$stage/native_hid.py"
+    rm -f "$stage/puck_camera_runtime.py" "$stage/frame_camera_worker.py" "$stage/frame_palm_bootstrap.py"
+    rm -f "$stage/setup_frame.py" "$stage/bootstrap.py"
+    rmdir "$stage"
+}
+trap cleanup EXIT
+head -c "$1" > "$stage/bundle"
+tar -xzf "$stage/bundle" -C "$stage"
+echo SF_CHECK
+python3 -IBu "$stage/setup_frame.py"
+echo SF_START
+# The exclusive reverse forward belongs to this connection. A surviving unit
+# may still be running the payload from a connection lost during sleep.
+if systemctl --user is-active --quiet "$unit"; then
+    systemctl --user stop "$unit"
+fi
+systemd-run --user --unit="$unit" --collect --property=Restart=no /bin/sh "$stage/run-frame.sh" "$stage/controller-utils-pc-puck-arm64"
+invocation=$(systemctl --user show "$unit" -p InvocationID --value)
+for attempt in {1..40}; do
+    systemctl --user is-active --quiet "$unit" || break
+    result=$(python3 -B "$stage/control_client.py" status) || result=failed
+    case "$result" in
+        "ok "*| "inactive "*) break ;;
+    esac
+    sleep 0.25
+done
+if systemctl --user is-active --quiet "$unit"; then
+    case "$result" in
+        "ok "*| "inactive "*) ;;
+        *) echo "追踪服务已启动，但 Controller Utils 控制接口无响应。请退出旧版 Controller Utils 后重连。" >&2; exit 1 ;;
+    esac
+    echo "FRAME_PUCK_READY $stage"
+    while systemctl --user is-active --quiet "$unit"; do
+        if read -r -t 2 seq action; then
+            case "$seq" in ''|*[!0-9]*) continue ;; esac
+            case "$action" in
+              status|recenter|acquire|enable|disable|brightness_up|brightness_down|smoothing_up|smoothing_down|route_pc|route_frame|route_active|route_native_active|route_restored|route_error)
+                result=$(python3 -B "$stage/control_client.py" "$action") || result=failed
+                printf 'CU_REPLY %s %s\n' "$seq" "$result" ;;
+            esac
+            continue
+        else rc=$?; fi
+        if [ "$rc" -le 128 ]; then exit 0; fi
+    done
+fi
+journalctl --user -u "$unit" -n 4 --no-pager -o cat >&2
+exit 1
+'''
+
+
+class FrameConnection(threading.Thread):
+    def __init__(self, events, profile, address, port, method="ssh", target="", user="steamos"):
+        super().__init__(daemon=True)
+        self.events = events
+        self.profile, self.address, self.port = profile, address, port
+        self.method, self.target, self.user = method, target, user
+        self.cancel = threading.Event()
+        self.commands = queue.Queue()
+        self.setup_actions = queue.Queue()
+        self.native_context = None
+
+    def run(self):
+        process = None
+        detail = "SSH 会话已结束"
+        auth_lifetime = None
+        try:
+            env = None
+            if self.method == "ssh":
+                args = ssh_args(self.profile, self.address, self.port)
+            else:
+                auth_lifetime = tempfile.TemporaryDirectory(prefix="frame-puck-auth-")
+                args, env, self.user = interactive_ssh(
+                    self.method, self.target, self.user, self.port, PORT, self.cancel,
+                    lambda msg: self.events.put(("auth", msg)), auth_lifetime.name)
+            transport = args.copy()
+            payload = frame_payload()
+            args += ["bash -c " + shlex.quote(REMOTE) + " frame-puck " + str(len(payload))]
+            if self.cancel.is_set():
+                return
+            helper_dir = env["PATH"].split(os.pathsep, 1)[0] if env else None
+            process = subprocess.Popen(args, cwd=helper_dir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, env=env, creationflags=subprocess.CREATE_NO_WINDOW)
+            lines = queue.Queue()
+
+            def read_lines():
+                for raw in process.stdout:
+                    lines.put(raw.decode("utf-8", errors="replace").strip())
+
+            reader = threading.Thread(target=read_lines, daemon=True)
+            reader.start()
+            send_errors = []
+            def send_payload():
+                try:
+                    process.stdin.write(payload)
+                    process.stdin.flush()
+                except OSError as error:
+                    send_errors.append(error)
+
+            writer = threading.Thread(target=send_payload, daemon=True)
+            writer.start()
+            ready = False
+            phase = "login"
+            pending = None
+            next_status = 0
+            sequence = 0
+            startup_timeout = 30 if self.method == "ssh" else 120
+            deadline = time.monotonic() + startup_timeout
+            while not self.cancel.is_set():
+                if process.poll() is not None:
+                    reader.join(1)
+                while not lines.empty():
+                    line = lines.get_nowait()
+                    if line == "SF_CHECK" and phase == "login":
+                        phase = "checking"
+                        deadline = time.monotonic() + 45
+                        self.events.put(("setup", phase))
+                    elif line.startswith("SF_WAIT ") and phase == "checking":
+                        phase = line.split()[-1]
+                        if phase not in ("install", "access", "blocked"):
+                            raise ValueError("未知的头显配置状态")
+                        deadline = None
+                        self.events.put(("setup", phase))
+                    elif line == "SF_SUDO" and phase == "checking":
+                        phase = "password"
+                        deadline = None
+                        self.events.put(("setup", phase))
+                    elif line == "SF_START" and phase == "checking":
+                        phase = "starting"
+                        deadline = time.monotonic() + 45
+                        self.events.put(("setup", phase))
+                    elif line.startswith("FRAME_PUCK_READY ") and phase == "starting":
+                        remote_script = line.split(" ", 1)[1] + "/native_hid.py"
+                        self.native_context = (transport, env, helper_dir, remote_script)
+                        ready = True
+                        self.events.put(("connected", self.profile if self.method == "ssh" else self.target))
+                    elif line.startswith("CU_REPLY "):
+                        fields = line.split()
+                        if pending and len(fields) >= 3 and fields[1] == str(sequence):
+                            self.events.put(("control", (pending, fields[2:])))
+                            pending = None
+                            next_status = time.monotonic() + 1
+                    elif line:
+                        detail = line
+                        if not ready:
+                            self.events.put(("log", line))
+                if process.poll() is not None:
+                    break
+                if send_errors:
+                    raise OSError(str(send_errors[0]))
+                if not ready and deadline is not None and time.monotonic() > deadline:
+                    raise TimeoutError("登录或启动头显追踪程序超时，请重试。")
+                if not ready and deadline is None:
+                    try:
+                        response = self.setup_actions.get_nowait()
+                    except queue.Empty:
+                        self.cancel.wait(0.1)
+                        continue
+                    if phase != "password" and response not in ("configure", "skip", "check"):
+                        raise ValueError("未知的配置操作")
+                    process.stdin.write(response.encode("utf-8") + b"\n")
+                    process.stdin.flush()
+                    del response
+                    phase = "checking"
+                    deadline = time.monotonic() + 900
+                if pending and time.monotonic() >= reply_deadline:
+                    self.events.put(("control", (pending, ["timeout"])))
+                    pending = None
+                    next_status = time.monotonic() + 3
+                if ready and not pending:
+                    try:
+                        pending = self.commands.get_nowait()
+                    except queue.Empty:
+                        if time.monotonic() >= next_status:
+                            pending = "status"
+                    if pending:
+                        sequence += 1
+                        reply_deadline = time.monotonic() + 5
+                        process.stdin.write(f"{sequence} {pending}\n".encode("ascii"))
+                        process.stdin.flush()
+                self.cancel.wait(0.1)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            detail = str(error)
+        finally:
+            if auth_lifetime:
+                auth_lifetime.cleanup()
+            if process:
+                if writer.is_alive():
+                    process.terminate()
+                writer.join()
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    process.wait(4)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                reader.join()
+                process.stdout.close()
+            self.events.put(("disconnected", "" if self.cancel.is_set() else detail))

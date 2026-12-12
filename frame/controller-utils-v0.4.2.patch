@@ -1,0 +1,107 @@
+diff --git a/src/controller/device.h b/src/controller/device.h
+--- a/src/controller/device.h
++++ b/src/controller/device.h
+@@ -25,7 +25,8 @@
+     virtual bool reset_menu_reports() {
+         return false;
+     }
+-    virtual void close() noexcept = 0;
++    virtual bool tracking_only() const noexcept { return false; }
++    virtual void close() noexcept = 0;
+ };
+ 
+ class LinuxHidTransport final : public HidTransport {
+@@ -70,7 +71,8 @@
+     ControllerDevice(const ControllerDevice &) = delete;
+     ControllerDevice &operator=(const ControllerDevice &) = delete;
+     ~ControllerDevice();
+-    std::string serial();
++    std::string serial();
++    bool tracking_only() const noexcept { return transport_->tracking_only(); }
+     std::optional<ControllerInput> read(double timeout);
+     bool menu_reports(bool enabled) {
+         return !closed_ && transport_->menu_reports(enabled);
+diff --git a/src/controller/reader.cpp b/src/controller/reader.cpp
+--- a/src/controller/reader.cpp
++++ b/src/controller/reader.cpp
+@@ -1,6 +1,9 @@
+ #include "reader.h"
+-#include "platform/linux/error.h"
+-#include <stdexcept>
++#include "platform/linux/error.h"
++#include "remote_hid.h"
++#include <cstdlib>
++#include <stdexcept>
++#include <string_view>
+ #include <system_error>
+ 
+ namespace ct {
+@@ -7,9 +10,11 @@
+ ControllerReader::ControllerReader(std::function<std::shared_ptr<ControllerDevice>()> open,
+                                    std::function<double()> monotonic)
+-    : open_(
+-          open
+-              ? std::move(open)
+-              : [] { return std::make_shared<ControllerDevice>(ControllerConnection::Bluetooth); }),
++    : open_(open ? std::move(open) : [] {
++          const char *remote = std::getenv("CONTROLLER_UTILS_PC_PUCK");
++          if (remote && std::string_view(remote) == "1")
++              return std::make_shared<ControllerDevice>(std::make_unique<RemoteHidTransport>());
++          return std::make_shared<ControllerDevice>(ControllerConnection::Bluetooth);
++      }),
+       monotonic_(monotonic ? std::move(monotonic) : monotonic_time) {}
+ 
+ std::vector<ControllerInput> ControllerReader::poll(bool awake) {
+diff --git a/src/tracking/optical_session.cpp b/src/tracking/optical_session.cpp
+--- a/src/tracking/optical_session.cpp
++++ b/src/tracking/optical_session.cpp
+@@ -43,13 +43,15 @@
+     if (saved && saved->headset_serial == cal.headset_serial && saved->controller_serial == serial)
+         resume = saved;
+     try {
+-        driver.reset(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+-        sockaddr_un a{};
+-        auto size = optical::address(a);
+-        if (!driver || connect(driver.get(), reinterpret_cast<sockaddr *>(&a), size) ||
+-            !optical::same_user(driver.get()))
+-            throw std::runtime_error(
+-                "Controller Utils optical driver is unavailable. Restart SteamVR.");
++        if (!device->tracking_only()) {
++            driver.reset(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
++            sockaddr_un a{};
++            auto size = optical::address(a);
++            if (!driver || connect(driver.get(), reinterpret_cast<sockaddr *>(&a), size) ||
++                !optical::same_user(driver.get()))
++                throw std::runtime_error(
++                    "Controller Utils optical driver is unavailable. Restart SteamVR.");
++        }
+         camera =
+             children({"/usr/bin/python3", "-B", (root / "optical/frame_camera_runtime.py").string(),
+                       cal.headset_serial});
+@@ -56,8 +58,10 @@
+-        try {
+-            filter = ui(serial, false);
+-        } catch (const std::exception &e) {
+-            input.error = e.what();
+-        }
++        if (!device->tracking_only()) {
++            try {
++                filter = ui(serial, false);
++            } catch (const std::exception &e) {
++                input.error = e.what();
++            }
++        }
+     } catch (...) {
+         close();
+         throw;
+@@ -608,8 +612,8 @@
+             index && runtime.serial(*index) == "controllerutils-sc26-input-" + serial;
+     }
+     const bool cursor_only = update_beam(mono);
+-    if (now - sent >= .009) {
+-        auto controls = input.input.value_or(InputControls{});
++    if (driver && now - sent >= .009) {
++        auto controls = input.input.value_or(InputControls{});
+         controls.activate = !input.activation_confirmed;
+         if (bound_input) {
+             // Both the native gate and Bluetooth menu transport feed this same virtual

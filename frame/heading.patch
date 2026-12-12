@@ -1,0 +1,244 @@
+--- a/tools/frame_palm_bootstrap.py
++++ b/tools/frame_palm_bootstrap.py
+@@ -1,6 +1,7 @@
+ """Estimate a gamepad starting pose from its stereo LED position and two scene images."""
+ 
+ import math
++import os
+ import subprocess
+ from dataclasses import dataclass
+ from pathlib import Path
+@@ -18,7 +19,7 @@
+ 
+     def __enter__(self):
+         self.process = subprocess.Popen(
+-            [Path(__file__).with_name("frame_palm_inference"), self.model],
++            [Path(os.environ.get("FRAME_PUCK_OPTICAL", Path(__file__).parent)) / "frame_palm_inference", self.model],
+             stdin=subprocess.PIPE,
+             stdout=subprocess.PIPE,
+         )
+@@ -128,6 +129,7 @@
+         ):
+             raise ValueError("Invalid headset calibration")
+         self.infer = infer
++        self.require_both = False
+         self.previous = None
+         self.streak = 0
+         self.last_time = self.last_led_time = -math.inf
+@@ -222,6 +224,8 @@
+             patches.append(sample_gray(im, xy[..., 0], xy[..., 1]))
+         left = self._hand(patches, led, basis, -1)
+         right_hand = self._hand(patches, led, basis, 1)
++        if self.require_both and (left is None or right_hand is None):
++            return None
+         if left is None and right_hand is None:
+             return None
+         if left is not None and right_hand is not None:
+--- a/tools/frame_camera_worker.py
++++ b/tools/frame_camera_worker.py
+@@ -52,6 +52,11 @@
+         self.executor = executor
+         self.pending = None
+         self.reset_palm = False
++        self.heading = PalmBootstrap(config, infer)
++        self.heading.require_both = True
++        self.heading_job = False
++        self.next_heading = 0.0
++        self.burst_end = 0.0
+ 
+     def reacquire(self):
+         self.needs_seed = True
+@@ -65,12 +70,13 @@
+         self.check_resume = False
+         self.scene = None
+ 
+-    def seed(self, pose):
+-        self.accept_alignment()
++    def pose_event(self, pose, heading):
++        if not heading:
++            self.accept_alignment()
+         transform = np.column_stack(
+             [self.head[:, :3] @ pose.rotation, self.head[:, :3] @ pose.led + self.head[:, 3]]
+         )
+-        return dict(op="seed", time=pose.time, transform=transform.ravel().tolist())
++        return dict(op="heading" if heading else "seed", time=pose.time, transform=transform.ravel().tolist())
+ 
+     def exposure(self, kind, t, images, timely, borrowed=False):
+         events = []
+@@ -78,6 +84,11 @@
+             not timely(t) or (kind == 38 and (self.enabled_at is None or t < self.enabled_at))
+         ):
+             return events
++        heading = self.seeded and not self.needs_seed and not self.check_resume
++        if heading and t >= self.next_heading:
++            self.burst_end = t + 0.85
++            self.next_heading = t + 2.5
++        capture = self.needs_seed or (heading and t < self.burst_end)
+         if kind == 38:
+             if self.first_ir is None:
+                 self.first_ir = t
+@@ -112,11 +123,13 @@
+                     self.pending = None
+                     if (
+                         pose
+-                        and self.needs_seed
++                        and (heading if self.heading_job else self.needs_seed)
+                         and not self.reset_palm
+                         and 0 <= t - pose.time < 0.45
+                     ):
+-                        events.append(self.seed(pose))
++                        events.append(self.pose_event(pose, self.heading_job))
++                        if self.heading_job:
++                            self.burst_end = 0.0
+                 if (self.seeded or self.check_resume) and timely(t):
+                     events.append(
+                         dict(
+@@ -136,11 +149,11 @@
+                         direction=(self.head[:, :3] @ ray).tolist(),
+                     )
+                 )
+-        elif self.needs_seed and all(k in images for k in self.front):
++        elif capture and self.pending is None and all(k in images for k in self.front):
+             # Inference can outlive a producer lease. Retain only the two startup images.
+             self.scene = t, [images[k].copy() if borrowed else images[k] for k in self.front]
+         if (
+-            not self.needs_seed
++            not capture
+             or self.scene is None
+             or self.fix is None
+             or self.pending is not None
+@@ -156,10 +169,12 @@
+             self.palm.previous = None
+             self.palm.streak = 0
+             self.reset_palm = False
++        estimator = self.heading if heading else self.palm
++        self.heading_job = heading
+         if self.executor is not None:
+-            self.pending = self.executor.submit(self.palm.update, scene, images, ir, p, g)
+-        elif pose := self.palm.update(scene, images, ir, p, g):
+-            events.append(self.seed(pose))
++            self.pending = self.executor.submit(estimator.update, scene, images, ir, p, g)
++        elif pose := estimator.update(scene, images, ir, p, g):
++            events.append(self.pose_event(pose, heading))
+         return events
+ 
+ 
+--- a/src/tracking/optical_session.h
++++ b/src/tracking/optical_session.h
+@@ -22,6 +22,8 @@
+     InertialPosition position;
+     PoseHistory heads;
+     std::optional<Quaternion> alignment;
++    double heading_offset = 0, last_heading = 0;
++    bool capture_heading_offset = false;
+     std::optional<BodyPoseMessage> last_valid_pose;
+     std::optional<Vector3> last_up;
+     std::optional<TrackingResume> resume;
+--- a/src/tracking/optical_session.cpp
++++ b/src/tracking/optical_session.cpp
+@@ -2,6 +2,7 @@
+ #include "interaction/gestures.h"
+ #include "platform/linux/resource.h"
+ #include <algorithm>
++#include <cstdlib>
+ #include <iostream>
+ 
+ namespace ct {
+@@ -52,9 +53,10 @@
+                 throw std::runtime_error(
+                     "Controller Utils optical driver is unavailable. Restart SteamVR.");
+         }
+-        camera =
+-            children({"/usr/bin/python3", "-B", (root / "optical/frame_camera_runtime.py").string(),
+-                      cal.headset_serial});
++        const char *camera_runtime = device->tracking_only() ? std::getenv("FRAME_PUCK_CAMERA_RUNTIME") : nullptr;
++        camera = children({"/usr/bin/python3", "-B",
++                           camera_runtime ? camera_runtime : (root / "optical/frame_camera_runtime.py").string(),
++                           cal.headset_serial});
+         if (!device->tracking_only()) {
+             try {
+                 filter = ui(serial, false);
+@@ -97,6 +99,8 @@
+         return;
+     const double half = (std::atan2((*head)[2], (*head)[10]) - std::atan2(back[0], back[2])) / 2;
+     alignment = multiply(Quaternion{std::cos(half), 0, std::sin(half), 0}, *alignment);
++    capture_heading_offset = true;
++    last_heading = raw_time();
+     if (!guide.started)
+         guide.finish(raw_time());
+ }
+@@ -244,6 +248,35 @@
+         send_command("lit");
+         return;
+     }
++    if (op == "heading") {
++        const double t = json::number(json::field(event, "time"));
++        if (!acquired() || resume || t <= last_heading || now - t < -.02 || now - t > .4 ||
++            !fix || std::abs(t - fix) > .25)
++            return;
++        const auto head = heads.at(t), measured = imu.history.at(t);
++        if (!head || !measured)
++            return;
++        const auto pose = json::numbers<12>(json::field(event, "transform"));
++        validate_pose(pose);
++        const auto optical = rotate(multiply(quaternion(*head), quaternion(pose)), {0, 0, 1});
++        const auto predicted = rotate(multiply(*alignment, quaternion(*measured)), {0, 0, 1});
++        if (std::min(std::hypot(optical[0], optical[2]), std::hypot(predicted[0], predicted[2])) < .5)
++            return;
++        const double pi = std::acos(-1.);
++        const double delta = std::remainder(std::atan2(optical[0], optical[2]) -
++                                            std::atan2(predicted[0], predicted[2]), 2*pi);
++        if (capture_heading_offset) {
++            heading_offset = -delta;
++            capture_heading_offset = false;
++        }
++        const double error = std::remainder(delta + heading_offset, 2*pi);
++        if (std::abs(error) > pi/3) return;
++        const double half = .5 * std::clamp(.15 * error, -pi/90, pi/90);
++        alignment = multiply(Quaternion{std::cos(half), 0, std::sin(half), 0}, *alignment);
++        if (!last_heading) std::clog << "Tracking: optical heading reference acquired\n";
++        last_heading = t;
++        return;
++    }
+     if (op != "seed" && op != "led" && op != "bearing")
+         throw std::runtime_error("Unknown camera observation");
+     const double t = json::number(json::field(event, "time"));
+@@ -283,6 +316,8 @@
+         }
+         discard_resume();
+         alignment = multiply(world, conjugate(*measured));
++        heading_offset = last_heading = 0;
++        capture_heading_offset = false;
+         restart_anchor = bool(guide.started);
+         if (!restart_anchor)
+             guide.finish(now);
+--- a/tests/optical_session_test.cpp
++++ b/tests/optical_session_test.cpp
+@@ -404,6 +404,27 @@
+     assert(aligned && aligned->time == before_heading->time && camera->restarts == 0);
+     const auto back = ct::rotate(aligned->orientation, {0, 0, 1});
+     assert(std::abs(std::atan2(back[0], back[2]) - .54) < 1e-6);
++
++    // Compare camera and IMU at exposure time. Keep the manual Realign offset,
++    // apply bounded yaw updates, and ignore a contradictory palm observation.
++    const auto optical_heading = [&](double yaw) {
++        for (int i = 0; i < 8; ++i) recovery_step();
++        const auto t = ct::raw_time() - .01;
++        camera->emit("led", t);
++        camera->emit("heading", t);
++        const auto transform = ct::rigid_pose({std::cos(yaw/2), 0, std::sin(yaw/2), 0}, {.1, -.2, -.5});
++        json_object_object_add(camera->events.back().get(), "transform", ct::json::value(transform));
++        const auto observed = recovery_step();
++        assert(observed);
++        const auto v = ct::rotate(observed->orientation, {0, 0, 1});
++        return std::atan2(v[0], v[2]);
++    };
++    const auto manual = optical_heading(.12);
++    assert(std::abs(manual - .54) < .002);
++    const auto corrected = optical_heading(.52);
++    assert(corrected > manual + .025 && corrected < manual + .036);
++    assert(std::abs(optical_heading(2.3) - corrected) < .002);
++
+ 
+     report.report.buttons = 0x4040;
+     for (int i = 0; i < 1000; ++i)

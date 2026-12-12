@@ -1,0 +1,192 @@
+#pragma once
+
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Data.Json.h>
+#include <winrt/Windows.UI.Xaml.h>
+#include <winrt/Windows.UI.Xaml.Controls.h>
+#include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
+#include <winrt/Windows.UI.Xaml.Markup.h>
+#include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/Windows.UI.Xaml.Shapes.h>
+#include <deque>
+#include "Layout.h"
+
+using namespace winrt;
+using namespace Windows::UI::Xaml;
+using namespace Windows::UI::Xaml::Controls;
+using namespace Windows::Data::Json;
+
+struct ControlPanel {
+    FrameworkElement root{nullptr};
+    std::deque<hstring> actions;
+    hstring phase, last;
+    bool updating = false, initialized = false, receiver = false;
+    const wchar_t* methods[3] = {L"devkit", L"password", L"ssh"};
+    const wchar_t* modes[3] = {L"auto", L"on", L"off"};
+
+    template<typename T = FrameworkElement> T find(const wchar_t* name) {
+        return root.FindName(name).as<T>();
+    }
+    void show(const wchar_t* name, bool visible) {
+        find(name).Visibility(visible ? Visibility::Visible : Visibility::Collapsed);
+    }
+    void label(const wchar_t* name, hstring const& value) {
+        find<Button>(name).Content(box_value(value));
+    }
+    void text(const wchar_t* name, hstring const& value) {
+        auto block = find<TextBlock>(name);
+        if (block.Text() != value) block.Text(value);
+    }
+    void page(bool setup) {
+        show(L"home", !setup);
+        show(L"setupPage", setup);
+        for (auto name : {L"console", L"configurePage"}) {
+            bool selected = (wcscmp(name, L"configurePage") == 0) == setup;
+            find<Button>(name).Background(Media::SolidColorBrush(
+                selected ? Windows::UI::Color{255,36,75,78} : Windows::UI::Color{0,0,0,0}));
+        }
+    }
+    void methodFields() {
+        int index = find<ComboBox>(L"method").SelectedIndex();
+        show(L"pairHint", index == 0);
+        show(L"user", index == 1);
+        show(L"profile", index == 2);
+        show(L"address", index == 2);
+        show(L"target", index != 2);
+    }
+    void enqueue(hstring const& name) {
+        JsonObject request;
+        if (name == L"connect" && phase == L"offline") {
+            auto index = find<ComboBox>(L"method").SelectedIndex();
+            if (index < 0) return;
+            request.SetNamedValue(L"method", JsonValue::CreateStringValue(methods[index]));
+            for (auto field : {L"profile", L"address", L"user", L"target"})
+                request.SetNamedValue(field, JsonValue::CreateStringValue(find<TextBox>(field).Text()));
+        }
+        if (name == L"authorize") {
+            auto box = find<PasswordBox>(L"password");
+            request.SetNamedValue(L"password", JsonValue::CreateStringValue(box.Password()));
+            box.Password(L"");
+        }
+        request.SetNamedValue(L"action", JsonValue::CreateStringValue(name));
+        actions.push_back(request.Stringify());
+    }
+    hstring next() {
+        if (actions.empty()) return {};
+        auto command = std::move(actions.front());
+        actions.pop_front();
+        return command;
+    }
+    void init(bool steam = false) {
+        receiver = steam;
+        root = Markup::XamlReader::Load(steam ? receiverLayout : mainLayout).as<FrameworkElement>();
+        if (steam) {
+            find<Button>(L"back").Click([this](auto&&, auto&&){ enqueue(L"return"); });
+            find<ComboBox>(L"slot").SelectionChanged([this](auto&&, auto&&) {
+                auto picker = find<ComboBox>(L"slot");
+                if (updating || picker.SelectedIndex() < 0) return;
+                auto choice = unbox_value<hstring>(picker.SelectedItem());
+                JsonObject request;
+                request.SetNamedValue(L"slot", JsonValue::CreateNumberValue(
+                    picker.SelectedIndex() == 0 ? 0 : choice.back() - L'0'));
+                actions.push_back(request.Stringify());
+            });
+            return;
+        }
+        page(false);
+        find<Button>(L"console").Click([this](auto&&, auto&&){ page(false); });
+        find<Button>(L"configurePage").Click([this](auto&&, auto&&){ page(true); });
+        for (auto name : {L"connect", L"configure", L"skip", L"check", L"route_pc", L"route_frame",
+                          L"tracking", L"acquire", L"recenter", L"brightness_down", L"brightness_up",
+                          L"smoothing_down", L"smoothing_up"}) {
+            find<Button>(name).Click([this,name](auto&&, auto&&){
+                if (!initialized) return;
+                if (wcscmp(name, L"connect") == 0 && phase != L"offline") enqueue(L"disconnect");
+                else if (wcscmp(name, L"configure") == 0 && phase == L"password") enqueue(L"authorize");
+                else enqueue(name);
+            });
+        }
+        for (auto item : {L"开发者模式主机配对", L"输入密码连接", L"已有 SSH 配置"})
+            find<ComboBox>(L"method").Items().Append(box_value(hstring(item)));
+        for (auto item : {L"自动追踪", L"红外常亮", L"关闭红外"})
+            find<ComboBox>(L"mode").Items().Append(box_value(hstring(item)));
+        for (auto item : {L"通用手柄（Steam Input）", L"原生 Steam Controller"})
+            find<ComboBox>(L"device").Items().Append(box_value(hstring(item)));
+        find<ComboBox>(L"method").SelectionChanged([this](auto&&,auto&&){ methodFields(); });
+        find<ComboBox>(L"mode").SelectionChanged([this](auto&&,auto&&){
+            int index = find<ComboBox>(L"mode").SelectedIndex();
+            if (!updating && index >= 0) enqueue(modes[index]);
+        });
+        find<ComboBox>(L"device").SelectionChanged([this](auto&&,auto&&){
+            if (!updating) enqueue(find<ComboBox>(L"device").SelectedIndex() == 1 ? L"native" : L"generic");
+        });
+    }
+    void update(hstring const& data) {
+        if (data.empty() || last == data) return;
+        last = data;
+        auto state = JsonObject::Parse(data);
+        updating = true;
+        if (receiver) {
+            text(L"status", state.GetNamedString(L"status"));
+            auto picker = find<ComboBox>(L"slot");
+            auto slots = state.GetNamedArray(L"choices");
+            show(L"slot", slots.Size() > 1);
+            picker.Items().Clear();
+            picker.Items().Append(box_value(L"自动识别"));
+            picker.SelectedIndex(0);
+            for (auto value : slots) {
+                picker.Items().Append(box_value(L"XInput " + to_hstring(int(value.GetNumber()))));
+                if (state.GetNamedNumber(L"slot") == value.GetNumber())
+                    picker.SelectedIndex(picker.Items().Size()-1);
+            }
+            updating = false;
+            return;
+        }
+        if (!initialized) {
+            for (auto field : {L"profile", L"address", L"user", L"target"})
+                find<TextBox>(field).Text(state.GetNamedString(field));
+            for (int i=0; i<3; ++i)
+                if (state.GetNamedString(L"method") == methods[i]) find<ComboBox>(L"method").SelectedIndex(i);
+            initialized = true;
+        }
+        for (int i=0; i<3; ++i)
+            if (state.GetNamedString(L"mode") == modes[i]) find<ComboBox>(L"mode").SelectedIndex(i);
+        find<ComboBox>(L"device").SelectedIndex(state.GetNamedBoolean(L"native") ? 1 : 0);
+        find<ComboBox>(L"device").IsEnabled(state.GetNamedBoolean(L"picker"));
+        for (auto name : {L"sc",L"sf",L"route",L"settings",L"light",L"smooth",L"feedback",L"setup"})
+            text(name, state.GetNamedString(name));
+        show(L"feedback", !state.GetNamedString(L"feedback").empty());
+        for (auto name : {L"connect",L"route_pc",L"route_frame",L"tracking",L"brightness_up",
+                          L"brightness_down",L"smoothing_up",L"smoothing_down"})
+            find<Button>(name).IsEnabled(state.GetNamedBoolean(name));
+        for (auto name : {L"acquire", L"recenter"}) find<Button>(name).IsEnabled(state.GetNamedBoolean(L"align"));
+        label(L"tracking", state.GetNamedBoolean(L"enabled") ? L"关闭追踪" : L"开启追踪");
+        bool focusPassword = phase != L"password";
+        phase = state.GetNamedString(L"phase");
+        bool offline = phase == L"offline", password = phase == L"password";
+        bool access = phase == L"access", install = phase == L"install", ready = phase == L"ready";
+        for (auto name : {L"profile",L"address",L"target",L"user",L"method"}) find<Control>(name).IsEnabled(offline);
+        label(L"connect", offline ? L"连接头显" : phase == L"login" ? L"取消连接" : L"断开头显");
+        find<Shapes::Ellipse>(L"dot").Fill(Media::SolidColorBrush(ready ? Windows::UI::Color{255,99,225,194}
+            : offline ? Windows::UI::Color{255,136,153,172} : Windows::UI::Color{255,244,187,104}));
+        if (state.GetNamedBoolean(L"showSetup")) page(true);
+        show(L"progress", state.GetNamedBoolean(L"busy"));
+        show(L"password", password);
+        if (!password) find<PasswordBox>(L"password").Password(L"");
+        else if (focusPassword) find<PasswordBox>(L"password").Focus(FocusState::Programmatic);
+        show(L"configure", install || access || password);
+        label(L"configure", password ? L"授权并继续" : install ? L"安装并配置" : L"配置设备权限");
+        show(L"check", ready || access || install || phase == L"blocked");
+        label(L"check", ready ? L"重连并检查" : L"重新检查");
+        show(L"skip", password || access);
+        label(L"skip", password ? L"取消授权" : L"暂时跳过");
+        auto log = state.GetNamedString(L"log");
+        if (find<TextBlock>(L"log").Text() != log) {
+            text(L"log", log);
+            auto viewer = find<ScrollViewer>(L"records");
+            viewer.UpdateLayout();
+            viewer.ChangeView(nullptr, box_value(viewer.ScrollableHeight()).as<Windows::Foundation::IReference<double>>(), nullptr, true);
+        }
+        updating = false;
+    }
+};

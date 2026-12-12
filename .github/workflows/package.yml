@@ -1,0 +1,93 @@
+name: Package Windows desktop
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  frame:
+    name: Build Frame component
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++ make pkg-config libegl1-mesa-dev libgl1-mesa-dev libjson-c-dev \
+            libssl-dev libcairo2-dev libfontconfig1-dev libcurl4-openssl-dev \
+            libboost-dev libsystemd-dev python3
+      - name: Apply patches and build for Steam Frame
+        run: |
+          sh ./build-frame.sh
+          readelf -h build/controller-utils-pc-puck | grep -q 'Machine:.*AArch64'
+          cp build/controller-utils-pc-puck build/controller-utils-pc-puck-arm64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: frame-arm64
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            build/controller-utils-pc-puck-arm64
+            build/controller-utils-v0.4.2/packaging/bootstrap.py
+            build/controller-utils-v0.4.2/tools/frame_camera_worker.py
+            build/controller-utils-v0.4.2/tools/frame_palm_bootstrap.py
+            build/controller-utils-v0.4.2/third_party/openvr/LICENSE
+
+  windows:
+    name: Test and package Windows x64
+    needs: frame
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+          architecture: x64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: frame-arm64
+          path: build
+      - name: Run regression tests
+        run: python -X utf8 -m unittest discover -s tests -v
+      - name: Install packager
+        run: python -m pip install PyInstaller==6.22.3
+      - name: Build native XAML host and single-file executable
+        run: ./build-windows.ps1
+      - name: Verify embedded components and write SHA-256
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          from PyInstaller.archive.readers import CArchiveReader
+          from desktop_backend import frame_payload
+
+          print('Frame payload bytes:', len(frame_payload()))
+          archive = CArchiveReader('dist/FramePuckTracking.exe')
+          for name in ('XamlHost.dll', 'FrameAskPass.exe'):
+              assert archive.extract(name) == (Path('build') / name).read_bytes()
+          binary = Path('build/controller-utils-pc-puck-arm64')
+          assert archive.extract(str(binary)) == binary.read_bytes()
+          '@ | python -X utf8 -
+          if ($LASTEXITCODE) { throw 'Embedded component mismatch' }
+          $hash = (Get-FileHash dist/FramePuckTracking.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  FramePuckTracking.exe" | Set-Content dist/FramePuckTracking.exe.sha256 -Encoding ascii
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: FramePuckTracking-windows-x64
+          if-no-files-found: error
+          path: |
+            dist/FramePuckTracking.exe
+            dist/FramePuckTracking.exe.sha256
