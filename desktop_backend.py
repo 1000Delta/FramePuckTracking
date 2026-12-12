@@ -214,9 +214,15 @@ dir="$HOME/.local/share/frame-puck-tracking"
 mkdir -p "$dir"
 stage=$(mktemp -d "$dir/session.XXXXXX")
 invocation=
+resume=
 cleanup() {
     if [ -n "$invocation" ] && [ "$(systemctl --user show "$unit" -p InvocationID --value)" = "$invocation" ]; then
         systemctl --user stop "$unit" || true
+    fi
+    if [ "$resume" = resume ]; then
+        base="$HOME/.local/share/controller-utils"
+        systemd-run --user --quiet --collect --working-directory="$base" \
+            "$base/app/controller-utils" --background || echo "无法恢复原版 Controller Utils，请在头显手动打开。" >&2
     fi
     rm -f "$stage/bundle" "$stage/run-frame.sh" "$stage/controller-utils-pc-puck-arm64" "$stage/control_client.py" "$stage/native_hid.py"
     rm -f "$stage/puck_camera_runtime.py" "$stage/frame_camera_worker.py" "$stage/frame_palm_bootstrap.py"
@@ -244,6 +250,10 @@ echo SF_START
 # may still be running the payload from a connection lost during sleep.
 if systemctl --user is-active --quiet "$unit"; then
     systemctl --user stop "$unit"
+fi
+resume=$(python3 -IBu "$stage/setup_frame.py" handoff)
+if [ "$resume" = resume ]; then
+    echo "已暂停原版 Controller Utils 后台实例，断开后将恢复。"
 fi
 systemd-run --user --unit="$unit" --collect --property=Restart=no /bin/sh "$stage/run-frame.sh" "$stage/controller-utils-pc-puck-arm64"
 invocation=$(systemctl --user show "$unit" -p InvocationID --value)
@@ -274,7 +284,11 @@ if systemctl --user is-active --quiet "$unit"; then
         if [ "$rc" -le 128 ]; then exit 0; fi
     done
 fi
-journalctl --user -u "$unit" -n 4 --no-pager -o cat >&2
+log=$(journalctl --user -u "$unit" -n 8 --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$invocation" || true)
+printf '%s\n' "$log" >&2
+if [[ "$log" == *"Controller Utils is already starting"* ]]; then
+    echo "Controller Utils 已被其他实例占用，请在头显退出该实例后重连。" >&2
+fi
 exit 1
 '''
 

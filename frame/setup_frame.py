@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import stat
 
 
 BASE = Path.home() / ".local/share/controller-utils"
@@ -72,6 +73,70 @@ def inspect():
     if plan == "ready" and devices:
         plan = "access"
     return plan, devices
+
+
+def owns_instance_lock(proc, lock):
+    """Match the kernel's live flock, not just the PID left in app.lock."""
+    for fd in (proc / "fdinfo").iterdir():
+        try:
+            lines = fd.read_text().splitlines()
+        except FileNotFoundError:
+            continue
+        for line in lines:
+            fields = line.split()
+            if (len(fields) < 7 or fields[0] != "lock:" or
+                    fields[2:6] != ["FLOCK", "ADVISORY", "WRITE", proc.name]):
+                continue
+            major, minor, inode = fields[6].split(":")
+            if (int(inode) == lock.st_ino and os.makedev(int(major, 16), int(minor, 16)) == lock.st_dev):
+                return True
+    return False
+
+
+def is_background_owner(proc, lock):
+    original = BASE / "app/controller-utils"
+    return (proc.stat().st_uid == os.getuid() and not original.is_symlink()
+            and (proc / "exe").samefile(original)
+            and (proc / "cmdline").read_bytes().split(b"\0")[1:] == [b"--background", b""]
+            and owns_instance_lock(proc, lock))
+
+
+def handoff_background():
+    """Temporarily yield the stock instance to the PC build without changing autostart."""
+    import fcntl
+    import select
+
+    path = BASE / "app-data/app.lock"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(fd, "rb") as stream:
+        lock = os.fstat(fd)
+        if not stat.S_ISREG(lock.st_mode) or lock.st_uid != os.getuid() or lock.st_nlink != 1:
+            raise RuntimeError("无法核实 Controller Utils 的实例锁，已停止启动。")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            pass
+        raw = stream.read(64)
+        if not raw.isdigit() or int(raw) <= 1:
+            raise RuntimeError("Controller Utils 正在启动，请稍后重连。")
+        pid = int(raw)
+        process = os.pidfd_open(pid)
+        try:
+            if not is_background_owner(Path("/proc") / str(pid), lock):
+                raise RuntimeError("其他 Controller Utils 实例正在使用中，请在头显退出后重连。")
+            # The upstream SignalQueue handles SIGTERM by closing the app normally.
+            signal.pidfd_send_signal(process, signal.SIGTERM)
+            watcher = select.poll()
+            watcher.register(process, select.POLLIN)
+            if not watcher.poll(8000):
+                raise RuntimeError("原版 Controller Utils 未及时退出，请稍后重连。")
+            return True
+        finally:
+            os.close(process)
 
 
 def authorize():
@@ -321,7 +386,10 @@ def main():
 
 if __name__ == "__main__":
     try:
-        if sys.argv[1:2] == ["cleanup"]:
+        if sys.argv[1:] == ["handoff"]:
+            if handoff_background():
+                print("resume")
+        elif sys.argv[1:2] == ["cleanup"]:
             clean_frame(sys.argv[2:])
         else:
             main()

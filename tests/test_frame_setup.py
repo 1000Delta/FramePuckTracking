@@ -9,6 +9,34 @@ from frame import setup_frame
 
 
 class FrameSetupTests(unittest.TestCase):
+    def test_only_stock_background_process_with_actual_kernel_lock_can_yield(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(setup_frame, "BASE", Path(tmp)), \
+                patch.object(setup_frame.os, "getuid", return_value=Path(tmp).stat().st_uid, create=True), \
+                patch.object(setup_frame.os, "makedev", return_value=2056, create=True):
+            stock = Path(tmp) / "app/controller-utils"
+            stock.parent.mkdir()
+            stock.touch()
+            proc = Path(tmp) / "2690"
+            (proc / "fdinfo").mkdir(parents=True)
+            (proc / "exe").hardlink_to(stock)
+            command = proc / "cmdline"
+            command.write_bytes(b"controller-utils\0--background\0")
+            lock = Mock(st_dev=2056, st_ino=10758535)
+            info = proc / "fdinfo/18"
+            record = "lock:\t1: FLOCK  ADVISORY  WRITE 2690 08:08:10758535 0 EOF\n"
+            info.write_text(record)
+            self.assertTrue(setup_frame.is_background_owner(proc, lock))
+            for bogus in (record.replace("2690", "1234"), record.replace("10758535", "1"), ""):
+                info.write_text(bogus)
+                self.assertFalse(setup_frame.is_background_owner(proc, lock))
+            info.write_text(record)
+            command.write_bytes(b"controller-utils\0--show\0")
+            self.assertFalse(setup_frame.is_background_owner(proc, lock))
+            command.write_bytes(b"controller-utils\0--background\0")
+            (proc / "exe").unlink()
+            (proc / "exe").touch()
+            self.assertFalse(setup_frame.is_background_owner(proc, lock))
+
     def test_probe_distinguishes_missing_incompatible_and_ready(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(setup_frame, "BASE", Path(folder)), \
                 contextlib.redirect_stdout(io.StringIO()):
