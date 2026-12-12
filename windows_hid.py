@@ -49,7 +49,7 @@ class Collection:
         return 2 <= interface <= 5 and self.usage_page == 0xFF00 and self.usage == 1
 
 
-def steam_sdl():
+def steam_file(filename):
     import winreg
 
     candidates = []
@@ -59,15 +59,19 @@ def steam_sdl():
     ):
         try:
             with winreg.OpenKey(hive, key) as steam:
-                candidates.append(Path(winreg.QueryValueEx(steam, name)[0]) / "SDL3.dll")
+                candidates.append(Path(winreg.QueryValueEx(steam, name)[0]) / filename)
         except OSError:
             pass
     if root := os.environ.get("ProgramFiles(x86)"):
-        candidates.append(Path(root) / "Steam" / "SDL3.dll")
+        candidates.append(Path(root) / "Steam" / filename)
     for path in candidates:
         if path.is_file():
             return path
-    raise OSError("Steam's SDL3.dll was not found. Use --sdl with its full path.")
+    raise FileNotFoundError(f"Steam's {filename} was not found.")
+
+
+def steam_sdl():
+    return steam_file("SDL3.dll")
 
 
 class SdlHid:

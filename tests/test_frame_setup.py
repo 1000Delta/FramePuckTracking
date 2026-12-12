@@ -40,7 +40,10 @@ class FrameSetupTests(unittest.TestCase):
     def test_probe_distinguishes_missing_incompatible_and_ready(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(setup_frame, "BASE", Path(folder)), \
                 contextlib.redirect_stdout(io.StringIO()):
-            app = Path(folder) / "app"
+            base = Path(folder) / "controller-utils"
+            base.mkdir()
+            setup_frame.BASE = base
+            app = base / "app"
             self.assertEqual(setup_frame.inspect_app(), "install")
             app.mkdir()
             release = app / "release.json"
@@ -52,9 +55,42 @@ class FrameSetupTests(unittest.TestCase):
             for name in ("frame_camera_runtime.py", "frame_camera_hook.so", "frame_input_hook.so"):
                 (app / "optical" / name).touch()
             (app / "controller-utils").touch(mode=0o755)
-            (Path(folder) / "app-data").mkdir()
-            (Path(folder) / "app-data/camera-calibration.json").touch()
+            (base / "app-data").mkdir()
+            (base / "app-data/camera-calibration.json").touch()
+            self.assertEqual(setup_frame.inspect_app(), "install")
+            (app / "optical/frame_camera_runtime.py").write_text("pass")
+            (base / "app-data/camera-calibration.json").write_text('{"device":"frame","rig":[1]}')
+            driver = base / "native-driver/bin/linuxarm64/driver_controllerutils_native.so"
+            driver.parent.mkdir(parents=True)
+            import struct
+            binary = bytearray(120)
+            binary[:6] = b"\x7fELF\x02\x01"
+            struct.pack_into("<H", binary, 18, 183)
+            struct.pack_into("<Q", binary, 32, 64)
+            struct.pack_into("<HH", binary, 54, 56, 1)
+            for path in (app / "controller-utils", base / "controller-utils", driver,
+                         app / "optical/frame_camera_hook.so", app / "optical/frame_input_hook.so"):
+                path.write_bytes(binary)
+                path.chmod(0o755)
+            units = Path(folder) / "systemd/user"
+            for path, token in [(units / "steamvr.service.d/90-controller-utils-camera.conf", "camera-hook.env"),
+                                (units / "controller-utils-camera-environment.service", "frame_camera_environment.py"),
+                                (units / "steam.service.d/90-controller-utils-input.conf", "input-hook.env"),
+                                (app / "frame_camera_environment.py", "LD_PRELOAD"),
+                                (base / "app-data/camera-hook.env", "frame_camera_hook.so"),
+                                (base / "app-data/input-hook.env", "frame_input_hook.so")]:
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.write_text(token)
             self.assertEqual(setup_frame.inspect_app(), "ready")
+            (base / "app-data/input-hook.env").unlink()
+            driver.write_bytes(binary[:-1])
+            (app / "optical/frame_input_hook.so").unlink()
+            items = setup_frame.scan_items(setup_frame.APP_ROWS)
+            self.assertEqual(items["driver"][0], "warn")
+            self.assertEqual(items["input_config"][0], "warn")
+            self.assertEqual(items["input"][0], "missing")
+            self.assertEqual(items["camera"][0], "ok")
+            self.assertEqual(setup_frame.inspect_app(items), "install")
 
     def test_recheck_after_bad_password_and_repair(self):
         output = io.StringIO()

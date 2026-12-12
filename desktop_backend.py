@@ -1,4 +1,6 @@
+import hashlib
 import io
+import json
 import os
 import queue
 import re
@@ -16,6 +18,7 @@ from bridge import ControllerSession, PORT, pick_collection, query, serve_contro
 from windows_hid import Puck, SdlHid, steam_sdl
 from frame_pairing import interactive_ssh, pairing_digest, ssh_tool
 from input_route import map_gamepad
+from frame.setup_frame import SF_LABELS
 
 
 def brightness(session):
@@ -191,6 +194,27 @@ print("SF_BRIDGE_ABSENT")
 '''
 
 
+def audit_command(item):
+    if item != "all" and item not in SF_LABELS:
+        raise ValueError("未知检查项")
+    root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    source = (root / "frame/setup_frame.py").read_bytes()
+    digest = hashlib.sha256((root / "build/controller-utils-pc-puck-arm64").read_bytes()).hexdigest()
+    loader = f"import sys;exec(compile(sys.stdin.buffer.read({len(source)}),'<audit>','exec'))"
+    return source, shlex.join(["python3", "-IBu", "-c", loader, "audit", item, digest])
+
+
+def parse_items(line):
+    report = json.loads(line[len("SF_ITEMS "):])
+    if not isinstance(report, dict) or not report:
+        raise ValueError("缺少头显检查结果")
+    for key, data in report.items():
+        if (key not in SF_LABELS or not isinstance(data, list) or len(data) != 2 or
+                data[0] not in ("ok", "idle", "missing", "warn") or not isinstance(data[1], str)):
+            raise ValueError("无效的头显检查结果")
+    return report
+
+
 def frame_payload():
     root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
     archive = io.BytesIO()
@@ -270,11 +294,18 @@ if systemctl --user is-active --quiet "$unit"; then
         "ok "*| "inactive "*) ;;
         *) echo "追踪服务已启动，但 Controller Utils 控制接口无响应。请退出旧版 Controller Utils 后重连。" >&2; exit 1 ;;
     esac
+    python3 -IBu "$stage/setup_frame.py" audit all
     echo "FRAME_PUCK_READY $stage"
     while systemctl --user is-active --quiet "$unit"; do
         if read -r -t 2 seq action; then
             case "$seq" in ''|*[!0-9]*) continue ;; esac
             case "$action" in
+              audit_*)
+                if python3 -IBu "$stage/setup_frame.py" audit "${action#audit_}"; then
+                    printf 'CU_REPLY %s audited\n' "$seq"
+                else
+                    printf 'CU_REPLY %s failed\n' "$seq"
+                fi ;;
               status|recenter|acquire|enable|disable|brightness_up|brightness_down|smoothing_up|smoothing_down|route_pc|route_frame|route_active|route_native_active|route_restored|route_error)
                 result=$(python3 -B "$stage/control_client.py" "$action") || result=failed
                 printf 'CU_REPLY %s %s\n' "$seq" "$result" ;;
@@ -297,19 +328,21 @@ class FrameConnection(threading.Thread):
     CHOICES = {"sf_bridge", "sf_acl", "sf_app", "sf_pair"}
 
     def __init__(self, events, profile, address, port, method="ssh", target="", user="steamos",
-                 operation="connect", choices=None):
+                 operation="connect", choices=None, item="all"):
         super().__init__(daemon=True)
         self.events = events
         self.profile, self.address, self.port = profile, address, port
-        if operation not in ("connect", "cleanup", "verify"):
+        if operation not in ("connect", "cleanup", "verify", "audit"):
             raise ValueError("未知的头显操作")
         self.choices = set(choices or ())
         if (not self.choices <= self.CHOICES or (operation == "cleanup") != bool(self.choices)
                 or ("sf_pair" in self.choices and method != "devkit")):
             raise ValueError("无效的清理范围或连接方式")
         self.operation = operation
+        self.item = item
+        self.report = None
         self.verified = False
-        if operation == "verify":
+        if operation in ("verify", "audit"):
             self.port = None
         self.method, self.target, self.user = method, target, user
         self.cancel = threading.Event()
@@ -334,6 +367,9 @@ class FrameConnection(threading.Thread):
             if self.operation == "verify":
                 payload = b""
                 args += ["python3 -IBu -c " + shlex.quote(VERIFY_FRAME)]
+            elif self.operation == "audit":
+                payload, command = audit_command(self.item)
+                args.append(command)
             else:
                 payload = frame_payload()
                 options = sorted(self.choices)
@@ -376,6 +412,15 @@ class FrameConnection(threading.Thread):
                     reader.join(1)
                 while not lines.empty():
                     line = lines.get_nowait()
+                    if line.startswith("SF_ITEMS ") and self.operation != "verify":
+                        self.report = parse_items(line)
+                        if self.operation != "audit":
+                            self.events.put(("items", self.report))
+                        continue
+                    if self.operation == "audit":
+                        if line:
+                            detail = line
+                        continue
                     if self.operation == "verify":
                         if line == "SF_BRIDGE_ABSENT":
                             phase = "verified"
@@ -410,7 +455,10 @@ class FrameConnection(threading.Thread):
                     elif line.startswith("CU_REPLY "):
                         fields = line.split()
                         if pending and len(fields) >= 3 and fields[1] == str(sequence):
-                            self.events.put(("control", (pending, fields[2:])))
+                            if not pending.startswith("audit_"):
+                                self.events.put(("control", (pending, fields[2:])))
+                            elif fields[2:] != ["audited"]:
+                                self.events.put(("audit_error", pending))
                             pending = None
                             next_status = time.monotonic() + 1
                     elif line:
@@ -425,6 +473,11 @@ class FrameConnection(threading.Thread):
                     if phase == "verified" and process.returncode == 0:
                         self.verified = True
                         detail = ""
+                    if self.operation == "audit" and process.returncode == 0 and self.report:
+                        expected = set(SF_LABELS) if self.item == "all" else {self.item}
+                        if set(self.report) == expected:
+                            self.events.put(("items", self.report))
+                            detail = ""
                     break
                 if send_errors:
                     raise OSError(str(send_errors[0]))
@@ -436,7 +489,8 @@ class FrameConnection(threading.Thread):
                     except queue.Empty:
                         self.cancel.wait(0.1)
                         continue
-                    if phase != "password" and response not in ("configure", "skip", "check"):
+                    if (phase != "password" and response not in ("configure", "skip", "check")
+                            and not (response.startswith("audit_") and response[6:] in SF_LABELS)):
                         raise ValueError("未知的配置操作")
                     process.stdin.write(response.encode("utf-8") + b"\n")
                     process.stdin.flush()
@@ -444,7 +498,8 @@ class FrameConnection(threading.Thread):
                     phase = "checking"
                     deadline = time.monotonic() + 900
                 if pending and time.monotonic() >= reply_deadline:
-                    self.events.put(("control", (pending, ["timeout"])))
+                    self.events.put(("audit_error", pending) if pending.startswith("audit_")
+                                    else ("control", (pending, ["timeout"])))
                     pending = None
                     next_status = time.monotonic() + 3
                 if ready and not pending:
@@ -455,7 +510,7 @@ class FrameConnection(threading.Thread):
                             pending = "status"
                     if pending:
                         sequence += 1
-                        reply_deadline = time.monotonic() + 5
+                        reply_deadline = time.monotonic() + (20 if pending.startswith("audit_") else 5)
                         process.stdin.write(f"{sequence} {pending}\n".encode("ascii"))
                         process.stdin.flush()
                 self.cancel.wait(0.1)

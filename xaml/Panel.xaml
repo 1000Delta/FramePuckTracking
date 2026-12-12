@@ -54,6 +54,22 @@
             <Setter Property="BorderBrush" Value="#506075"/>
             <Setter Property="Background" Value="#121B27"/>
         </Style>
+        <DataTemplate x:Key="ComponentRow">
+            <Grid ColumnSpacing="10" MinHeight="37" BorderBrush="#283749" BorderThickness="0,0,0,1">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="10"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto" MaxWidth="182"/>
+                    <ColumnDefinition Width="32"/>
+                </Grid.ColumnDefinitions>
+                <Ellipse Width="9" Height="9" VerticalAlignment="Center"/>
+                <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="14" TextWrapping="Wrap"/>
+                <TextBlock Grid.Column="2" VerticalAlignment="Center" TextAlignment="Right" FontSize="13" TextWrapping="Wrap"/>
+                <Button Grid.Column="3" FontFamily="Segoe MDL2 Assets" Content="&#xE72C;" FontSize="13"
+                        Width="30" Height="29" MinWidth="0" MinHeight="0" Padding="0" Background="Transparent"
+                        HorizontalAlignment="Center" Foreground="#B4C2D4"/>
+            </Grid>
+        </DataTemplate>
     </Grid.Resources>
     <ScrollViewer x:Name="mainView" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel MaxWidth="880" Padding="28,22,28,26" Spacing="16">
@@ -176,16 +192,19 @@
             <StackPanel x:Name="pcPage" Spacing="14" Visibility="Collapsed">
                 <Border Style="{StaticResource Card}">
                     <StackPanel Spacing="12">
-                        <TextBlock Text="本机环境" Style="{StaticResource Section}"/>
+                        <Grid>
+                            <TextBlock Text="本机环境" Style="{StaticResource Section}" VerticalAlignment="Center"/>
+                            <Button x:Name="pc_check" Content="检测全部" HorizontalAlignment="Right"/>
+                        </Grid>
                         <TextBlock x:Name="pcPuck" Style="{StaticResource Note}"/>
-                        <TextBlock x:Name="pcStatus" Style="{StaticResource Note}" LineHeight="25" IsTextSelectionEnabled="True"/>
+                        <StackPanel x:Name="pcRows"/>
                         <Button x:Name="install_ssh" Content="安装系统 OpenSSH 客户端（需管理员授权）" Visibility="Collapsed"/>
                         <StackPanel Orientation="Horizontal" Spacing="8">
                             <Button x:Name="pc_configure" Content="配置 PC" Style="{StaticResource Primary}"/>
-                            <Button x:Name="pc_check" Content="重新检查"/>
                             <Button x:Name="steam" Content="打开 Steam"/>
                         </StackPanel>
                         <TextBlock Style="{StaticResource Note}" Text="配置会保存「配置头显」中的连接选项。选用开发者配对时，会在本机准备专用密钥。"/>
+                        <TextBlock Style="{StaticResource Note}" Text="仅通用模式需将当前 EXE 添加到 Steam 库，启用游戏手柄布局并从库启动一次。"/>
                         <TextBlock x:Name="pcResult" TextWrapping="Wrap" Foreground="#9CDCD1" IsTextSelectionEnabled="True"/>
                     </StackPanel>
                 </Border>
@@ -211,7 +230,10 @@
                 </Border>
                 <Border Style="{StaticResource Card}">
                     <StackPanel Spacing="12">
-                        <TextBlock Text="头显环境" Style="{StaticResource Section}"/>
+                        <Grid>
+                            <TextBlock Text="头显环境" Style="{StaticResource Section}" VerticalAlignment="Center"/>
+                            <Button x:Name="sf_check" Content="只读检测全部" HorizontalAlignment="Right"/>
+                        </Grid>
                         <ProgressBar x:Name="progress" IsIndeterminate="True" Visibility="Collapsed" Foreground="#63E1C2"/>
                         <TextBlock x:Name="setup" Style="{StaticResource Note}"/>
                         <PasswordBox x:Name="password" PlaceholderText="sudo 密码" MaxLength="256" Visibility="Collapsed" CornerRadius="7"/>
@@ -220,6 +242,8 @@
                             <Button x:Name="check" Content="重新检查" Visibility="Collapsed"/>
                             <Button x:Name="skip" Content="暂时跳过" Visibility="Collapsed"/>
                         </StackPanel>
+                        <TextBlock x:Name="sfChecked" Style="{StaticResource Note}"/>
+                        <StackPanel x:Name="sfRows"/>
                         <TextBlock Text="执行记录" FontWeight="SemiBold"/>
                         <Border Background="#101720" CornerRadius="9" Padding="12">
                             <ScrollViewer x:Name="records" Height="128" VerticalScrollBarVisibility="Auto">

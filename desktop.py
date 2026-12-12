@@ -7,6 +7,7 @@ import time
 import threading
 
 from desktop_backend import ControllerWorker, FrameConnection
+from frame.setup_frame import SF_LABELS
 from input_route import InputLease, receiver, shortcut_id
 from native_route import NativeRoute
 import pc_setup
@@ -17,6 +18,16 @@ METHODS = {"devkit": "开发者模式主机配对", "password": "输入密码连
 GENERIC = "通用手柄（Steam Input）"
 NATIVE = "原生 Steam Controller"
 INPUT_PREF = CONFIG.with_name("input-device.json")
+
+
+def component_rows(labels, values, checking=None):
+    rows = []
+    for key, title in labels.items():
+        state, detail = values.get(key, ("idle", "未检测"))
+        if checking in ("all", key):
+            state, detail = "idle", "检测中…"
+        rows.append(dict(id=key, title=title, state=state, detail=detail))
+    return rows
 
 
 def load_connection():
@@ -81,13 +92,19 @@ class Window:
         self.revision = 0
         self.pc_busy = False
         self.ssh_missing = False
-        self.pc_status = "正在检查本机环境…"
+        self.pc_items = {}
+        self.sf_items = {}
+        self.pc_checking = self.sf_checking = None
+        self.sf_checked = ""
         self.pc_result = ""
         self.worker.start()
         self.pc_task("pc_check")
 
-    def pc_task(self, action, settings=None):
+    def pc_task(self, action, settings=None, item="all"):
+        if item != "all" and item not in pc_setup.PC_LABELS:
+            return
         self.pc_busy = True
+        self.pc_checking = item
         self.pc_result = "正在安装 Windows OpenSSH 客户端，请确认管理员授权…" if action == "install_ssh" else "正在处理…"
 
         def work():
@@ -105,15 +122,48 @@ class Window:
             except Exception as error:
                 result = f"操作失败 · {error}"
             try:
-                status = pc_setup.inspect_pc()
+                status = pc_setup.inspect_pc(item)
             except Exception as error:
-                status = f"本机检查失败 · {error}"
+                status = {}
+                result = f"本机检查失败 · {error}"
             self.events.put(("pc_done", (status, result, cleared, pc_setup.ssh_missing())))
 
         threading.Thread(target=work, daemon=True).start()
 
     def maintenance_available(self):
         return not (self.pc_busy or self.link or self.native or self.lease or self.reconnect)
+
+    def reset_frame_items(self):
+        self.sf_items.clear()
+        self.sf_checked = ""
+        self.sf_checking = None
+
+    def audit_frame(self, form):
+        item = form.get("item", "all")
+        if self.sf_checking or (item != "all" and item not in SF_LABELS):
+            return
+        if self.link and self.phase in ("ready", "install", "access", "blocked") and not self.link.cancel.is_set():
+            self.sf_checking = item
+            if self.phase == "ready":
+                self.link.commands.put("audit_" + item)
+            else:
+                self.setup_state("working")
+                self.link.setup_actions.put("check" if item == "all" else "audit_" + item)
+        elif self.maintenance_available():
+            self.sf_checking = item
+            self.phase = "login"
+            self.setup_status = self.sf = "正在只读检查头显…"
+            self.link = FrameConnection(self.events, form["profile"].strip(), form["address"].strip(), None,
+                                        form["method"], form["target"].strip(), form["user"].strip() or "steamos",
+                                        operation="audit", item=item)
+            self.link.start()
+
+    def audit_failed(self):
+        keys = SF_LABELS if self.sf_checking == "all" else [self.sf_checking]
+        for key in keys:
+            if key:
+                self.sf_items[key] = ("warn", "未能确认")
+        self.sf_checking = None
 
     def confirmation(self):
         if not self.pending:
@@ -207,6 +257,8 @@ class Window:
         elif action == "skip":
             self.skipped = True
         self.setup_state("working")
+        if action != "skip":
+            self.reset_frame_items()
         self.link.setup_actions.put(action)
 
     def change_mode(self):
@@ -225,6 +277,7 @@ class Window:
             tmp = INPUT_PREF.with_suffix(".tmp")
             tmp.write_text(json.dumps(value), encoding="utf-8")
             tmp.replace(INPUT_PREF)
+            self.pc_items.update(pc_setup.inspect_pc("preference"))
             self.feedback = ("选择「发往 Frame」后生效。" if value == "generic" else
                               "发往 Frame 时按提示授权。原生模式下 PC 软件仍可能读取实体手柄。")
         except OSError:
@@ -242,7 +295,13 @@ class Window:
         opening, self.open_setup = self.open_setup, False
         busy = self.phase in ("working", "checking", "starting", "login")
         return dict(sc=self.sc, sf=self.sf, phase=self.phase, busy=busy,
-                    pcStatus=self.pc_status, pcResult=self.pc_result, pcBusy=self.pc_busy,
+                    pcItems=component_rows(pc_setup.PC_LABELS, self.pc_items, self.pc_checking),
+                    sfItems=component_rows(SF_LABELS, self.sf_items, self.sf_checking),
+                    sfChecked=self.sf_checked,
+                    canAudit=not self.sf_checking and (self.maintenance_available() or
+                             bool(self.phase in ("ready", "install", "access", "blocked") and self.link
+                                  and not self.link.cancel.is_set())),
+                    pcResult=self.pc_result, pcBusy=self.pc_busy,
                     sshMissing=self.ssh_missing,
                     maintenance=self.maintenance_available(), revision=self.revision, confirm=self.confirmation(),
                     cleanupStep=self.pending["action"] if self.pending else "",
@@ -296,7 +355,11 @@ class Window:
                 self.pending = request.copy()
             return
         if action == "pc_check" and not self.pc_busy:
-            self.pc_task(action)
+            self.pc_task(action, item=request.get("item", "all"))
+        elif action == "sf_check":
+            self.audit_frame(request)
+        elif action == "form_changed" and not self.link:
+            self.reset_frame_items()
         elif action == "install_ssh" and self.ssh_missing and self.maintenance_available():
             self.pc_task(action)
         elif action == "steam":
@@ -464,6 +527,7 @@ class Window:
             self.link.cancel.set()
             return
         self.skipped = False
+        self.reset_frame_items()
         self.setup_state("login")
         self.link = FrameConnection(self.events, self.profile.strip(), self.address.strip(), self.port,
                                     self.method, self.target.strip(), self.login.strip() or "steamos", operation=operation, choices=choices)
@@ -474,7 +538,9 @@ class Window:
             key, value = self.events.get_nowait()
             if key == "pc_done":
                 self.pc_busy = False
-                self.pc_status, self.pc_result, cleared, self.ssh_missing = value
+                report, self.pc_result, cleared, self.ssh_missing = value
+                self.pc_items.update(report)
+                self.pc_checking = None
                 if cleared:
                     self.profile, self.address, self.method, self.target, self.login = load_connection()
                     self.revision += 1
@@ -492,6 +558,13 @@ class Window:
             elif key == "auth" and self.link and not self.link.cancel.is_set():
                 self.sf = value
                 self.record(value)
+            elif key == "items" and self.link and not self.link.cancel.is_set():
+                self.sf_items.update(value)
+                scope = SF_LABELS[next(iter(value))] if len(value) == 1 else "全部检测"
+                self.sf_checked = time.strftime("%H:%M:%S") + " · " + scope
+                self.sf_checking = None
+            elif key == "audit_error":
+                self.audit_failed()
             elif key == "setup" and self.link and not self.link.cancel.is_set():
                 self.setup_state(value)
             elif key == "log":
@@ -505,6 +578,7 @@ class Window:
                     pc_setup.save_connection(CONFIG, dict(profile=self.link.profile, address=self.link.address,
                                                           method=self.link.method, user=self.link.user,
                                                           target=self.link.target))
+                    self.pc_items.update(pc_setup.inspect_pc("connection"))
                 except OSError:
                     self.sf = self.sf + "（连接配置保存失败）"
             elif key == "control" and self.link and not self.link.cancel.is_set():
@@ -513,6 +587,26 @@ class Window:
                 if self.link.operation == "verify":
                     self.finish_verification(value)
                     continue
+                if self.link.operation == "audit":
+                    canceled = self.link.cancel.is_set()
+                    self.link = None
+                    self.phase, self.sf = "offline", "未连接"
+                    if canceled or value or self.sf_checking:
+                        self.audit_failed()
+                        self.setup_status = "已取消检查。" if canceled else "检查失败 · " + connection_error(value)
+                    else:
+                        self.setup_status = "只读检查完成。点击「连接头显」可按需配置并启动桥接。"
+                    self.record(self.setup_status)
+                    continue
+                self.sf_checking = None
+                if self.link.operation == "connect":
+                    failed = value and self.phase in ("starting", "ready")
+                    for name in ("service", "control"):
+                        self.sf_items[name] = ("warn", "连接异常") if failed else ("idle", "已断开")
+                    if self.phase == "starting" and value:
+                        self.sf_items["bridge"] = ("warn", "启动失败 · 请复查")
+                if self.link.cancel.is_set() and self.phase in ("working", "starting", "checking", "password"):
+                    self.reset_frame_items()
                 cleaning = self.link.operation != "connect" and not self.link.cancel.is_set()
                 self.setup_state("offline")
                 self.link = None

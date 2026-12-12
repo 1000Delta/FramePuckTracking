@@ -6,9 +6,10 @@ import subprocess
 import sys
 import tempfile
 
-from frame_pairing import CLIENT_KEY, ensure_key, frame_host, system_directory, ssh_tool
-from input_route import CONFIG_DIR, SHORTCUT, saved_shortcut
-from windows_hid import steam_sdl
+from frame_pairing import CLIENT_KEY, ensure_key, frame_host, system_directory, ssh_tool, pairing_digest
+from input_route import CONFIG_DIR, SHORTCUT, is_shortcut, library_shortcut
+from windows_hid import steam_sdl, steam_file
+from frame.setup_frame import arm_binary
 
 
 CONNECTION = CONFIG_DIR / "connection.json"
@@ -61,47 +62,91 @@ try {
     return "已安装并验证 Windows OpenSSH 客户端。"
 
 
-def inspect_pc():
-    checks = []
-    try:
+PC_LABELS = {
+    "steam": "桌面 Steam", "sdl": "SDL3 手柄接口", "ssh": "Windows OpenSSH", "keygen": "SSH 密钥工具",
+    "askpass": "授权窗口", "binary": "内置 ARM64 桥接程序", "pair": "开发者配对密钥（可选）",
+    "shortcut": "Steam 库快捷方式（通用模式）", "cache": "接收器登记缓存", "links": "Windows 快捷方式（可选）",
+    "connection": "本机连接设置", "preference": "输入偏好",
+}
+
+
+def pc_item(key):
+    if key == "steam":
+        path = steam_file("steam.exe")
+        with path.open("rb") as source:
+            return ("ok", "已安装") if source.read(2) == b"MZ" else ("warn", "文件异常")
+    if key == "sdl":
         library = ctypes.CDLL(str(steam_sdl()))
         for symbol in ("SDL_hid_init", "SDL_hid_open_path", "SDL_hid_read_timeout",
                        "SDL_hid_get_feature_report", "SDL_hid_send_feature_report"):
             getattr(library, symbol)
-        checks.append("通过   Steam 和 SDL3 手柄接口")
-    except (OSError, AttributeError):
-        checks.append("需处理   请安装或更新桌面 Steam，再重新检查。")
-    try:
-        ssh = Path(ssh_tool())
-        version = subprocess.run([str(ssh), "-V"], capture_output=True, timeout=8,
-                                 creationflags=subprocess.CREATE_NO_WINDOW, check=True)
-        if b"OpenSSH" not in version.stderr + version.stdout:
-            raise OSError("SSH 版本检查失败")
-        checks.append("通过   系统 OpenSSH 和配对工具")
-    except (OSError, subprocess.SubprocessError) as error:
-        checks.append(f"需处理   SSH 检查失败，{error}")
-    try:
-        root = Path(getattr(sys, "_MEIPASS", Path(__file__).parent / "build"))
-        if not (root / "FrameAskPass.exe").is_file():
-            raise OSError("缺少授权窗口")
-        binary = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "build/controller-utils-pc-puck-arm64"
-        with binary.open("rb") as source:
-            header = source.read(20)
-        if header[:4] != b"\x7fELF" or header[18:20] != b"\xb7\0":
-            raise OSError("头显程序架构错误")
-        checks.append("通过   授权窗口和 ARM64 头显程序")
-    except OSError as error:
-        checks.append(f"需处理   {error}，请重新下载完整的 EXE。")
-    if CLIENT_KEY.is_file() and CLIENT_KEY.with_suffix(".pub").is_file():
-        checks.append("已有   本机开发者配对密钥")
-    else:
-        checks.append("可选   首次开发者配对时创建本机密钥")
-    shortcut = saved_shortcut()
-    if shortcut:
-        checks.append("已登记   通用模式的 Steam 快捷方式")
-    else:
-        checks.append("可选   通用模式需要将当前 EXE 添加为非 Steam 游戏，启用游戏手柄布局后从库启动一次。")
-    return "\n".join(checks)
+        return "ok", "可用"
+    if key in ("ssh", "keygen"):
+        folder = system_directory() / "OpenSSH"
+        if key == "ssh":
+            result = subprocess.run([str(folder / "ssh.exe"), "-V"], capture_output=True, timeout=8,
+                                    creationflags=subprocess.CREATE_NO_WINDOW, check=True)
+            if b"OpenSSH" not in result.stderr + result.stdout:
+                return "warn", "版本异常"
+        else:
+            with tempfile.TemporaryDirectory() as temp:
+                subprocess.run([str(folder / "ssh-keygen.exe"), "-q", "-t", "ed25519", "-N", "",
+                                "-f", str(Path(temp) / "test")], input=b"", capture_output=True,
+                               timeout=8, creationflags=subprocess.CREATE_NO_WINDOW, check=True)
+        return "ok", "已安装"
+    if key == "askpass":
+        path = Path(getattr(sys, "_MEIPASS", Path(__file__).parent / "build")) / "FrameAskPass.exe"
+        with path.open("rb") as source:
+            if source.read(2) != b"MZ" or path.stat().st_size < 1024:
+                return "warn", "文件异常"
+        return "ok", "已内置"
+    if key == "binary":
+        path = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "build/controller-utils-pc-puck-arm64"
+        return ("ok", "已内置") if arm_binary(path) else ("warn", "文件不完整")
+    if key == "pair":
+        public = CLIENT_KEY.with_suffix(".pub")
+        if not CLIENT_KEY.exists() and not public.exists():
+            return "missing", "未配对"
+        if not CLIENT_KEY.is_file() or not public.is_file():
+            return "warn", "密钥对不完整"
+        pairing_digest()
+        return "ok", "密钥对匹配"
+    if key == "shortcut":
+        return ("ok", "已添加") if library_shortcut() else ("missing", "未检测到")
+    if key == "links":
+        count = windows_links()
+        return ("ok", f"已创建 · {count}") if count else ("missing", "未创建")
+    paths = {"connection": CONNECTION, "preference": PREFERENCE, "cache": SHORTCUT}
+    path = paths[key]
+    if path.with_suffix(".tmp").exists():
+        return "warn", "写入中断 · 需复查"
+    if not path.exists():
+        return "idle", "默认设置" if key == "preference" else "未保存"
+    data = json.loads(path.read_bytes())
+    if key == "cache":
+        if not is_shortcut(data["id"]) or Path(data["exe"]) != Path(sys.executable):
+            return "warn", "登记已失效"
+    elif key == "connection":
+        if not (isinstance(data, dict) and data.get("method", "ssh") in ("devkit", "password", "ssh")
+                and all(isinstance(data.get(k), str) for k in ("profile", "address"))):
+            return "warn", "连接参数不完整"
+    elif data not in ("generic", "native"):
+        return "warn", "偏好无效"
+    return "ok", "已保存"
+
+
+def inspect_pc(item="all"):
+    report = {}
+    for key in PC_LABELS if item == "all" else [item]:
+        try:
+            report[key] = pc_item(key)
+        except FileNotFoundError:
+            report[key] = ("missing", "未安装")
+        except (KeyError, ValueError, TypeError):
+            report[key] = ("warn", "数据不完整")
+        except (OSError, AttributeError, subprocess.SubprocessError):
+            report[key] = ("warn", "检测失败")
+    return report
 
 
 def save_connection(path, settings):
@@ -128,7 +173,7 @@ def configure_pc(settings):
 PC_CHOICES = {"pc_cache", "pc_links", "pc_prefs", "pc_key"}
 
 
-def clear_links():
+def windows_links(*, remove=False):
     if not getattr(sys, "frozen", False):
         return 0
     system = system_directory()
@@ -144,7 +189,7 @@ foreach ($folder in 'DesktopDirectory','Programs') {
         if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
         $link = $shell.CreateShortcut($file.FullName)
         if ($link.TargetPath -eq $env:FRAME_PUCK_EXE -and !$link.Arguments) {
-            Remove-Item -LiteralPath $file.FullName
+            if ($env:FRAME_PUCK_REMOVE -eq '1') { Remove-Item -LiteralPath $file.FullName }
             $count++
         }
     }
@@ -154,11 +199,16 @@ $count
     import os
     result = subprocess.run([str(system / "WindowsPowerShell/v1.0/powershell.exe"),
                              "-NoProfile", "-NonInteractive", "-Command", script],
-                            env=dict(os.environ, FRAME_PUCK_EXE=str(Path(sys.executable).resolve())),
+                            env=dict(os.environ, FRAME_PUCK_EXE=str(Path(sys.executable).resolve()),
+                                     FRAME_PUCK_REMOVE="1" if remove else "0"),
                             cwd=system, capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
     if result.returncode:
         raise OSError("无法清理 Windows 快捷方式，请检查当前用户的桌面和开始菜单权限。")
     return int(result.stdout.strip())
+
+
+def clear_links():
+    return windows_links(remove=True)
 
 
 def clear_pc(choices):
@@ -188,4 +238,6 @@ def clear_pc(choices):
         results.append(f"Windows 快捷方式 {clear_links()} 个")
     for path in files:
         path.unlink(missing_ok=True)
+        if path in (CONNECTION, PREFERENCE, SHORTCUT):
+            path.with_suffix(".tmp").unlink(missing_ok=True)
     return "已处理 · " + "、".join(results) + "。"

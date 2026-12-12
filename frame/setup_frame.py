@@ -8,11 +8,12 @@ import re
 import runpy
 import signal
 import shutil
+import stat
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
-import stat
 
 
 BASE = Path.home() / ".local/share/controller-utils"
@@ -21,55 +22,210 @@ VERSION = "0.4.2"
 DEVICES = (("/dev/uhid", os.O_RDWR), ("/dev/uinput", os.O_WRONLY))
 
 
-def inspect_app():
+SF_LABELS = {
+    "host": "Steam Frame 系统", "manager": "用户服务管理器", "version": "Controller Utils 版本",
+    "stock": "原版主程序", "launcher": "原版启动器", "runtime": "相机运行脚本",
+    "camera": "相机组件", "input": "输入组件", "driver": "SteamVR 原生驱动",
+    "calibration": "相机校准数据", "cam_config": "SteamVR 相机服务配置", "input_config": "Steam 输入服务配置",
+    "udev": "手柄设备规则", "keep": "系统更新保留规则", "desktop": "头显应用快捷方式",
+    "uhid": "原生输入 · /dev/uhid", "uinput": "通用输入 · /dev/uinput",
+    "bridge": "PC Puck 桥接版", "service": "桥接服务", "control": "控制接口", "sessions": "会话文件",
+}
+APP_ROWS = ("version", "stock", "launcher", "runtime", "camera", "input", "driver", "calibration",
+            "cam_config", "input_config")
+
+
+def arm_binary(path, executable=False):
+    data = path.read_bytes()
+    if (len(data) < 64 or data[:6] != b"\x7fELF\x02\x01" or data[18:20] != b"\xb7\0"
+            or (executable and not os.access(path, os.X_OK))):
+        return False
+    # A truncated file can still have a valid ELF magic and machine type.
+    phoff, shoff = struct.unpack_from("<QQ", data, 32)
+    entry, count, section, sections = struct.unpack_from("<HHHH", data, 54)
+    return (entry >= 56 and count > 0 and phoff + entry * count <= len(data)
+            and shoff + section * sections <= len(data)
+            and all(offset + size <= len(data) for offset, size in
+                    (struct.unpack_from("<Q16xQ", data, phoff + index * entry + 8) for index in range(count))))
+
+
+def probe_item(key, stage=None, expected=None):
     app = BASE / "app"
-    release = app / "release.json"
-    if release.is_file():
-        try:
-            version = json.loads(release.read_bytes())["version"]
-        except (KeyError, TypeError, ValueError):
-            print("Controller Utils 版本信息损坏，请核对已安装的版本。")
-            return "blocked"
+    if key == "host":
+        if platform.machine() != "aarch64" or os.geteuid() == 0:
+            return "warn", "需 ARM64 普通用户"
+        variant = subprocess.check_output(["atomupd-manager", "tracked-variant"], timeout=6, text=True)
+        return ("ok", "ARM64 · VR") if variant.strip() == "vr" else ("warn", "系统类型不符")
+    if key == "manager":
+        subprocess.run(["systemctl", "--user", "show-environment"], stdout=subprocess.DEVNULL,
+                       check=True, timeout=6)
+        return "ok", "可用"
+    if key == "version":
+        version = json.loads((app / "release.json").read_bytes())["version"]
         if version != VERSION:
-            print(f"当前 Controller Utils 为 {version}，桥接需要 {VERSION}。请核对版本后重新检查。")
-            return "blocked"
-    elif app.exists() and any(app.iterdir()):
-        print("现有 Controller Utils 目录缺少版本信息，请先核对安装目录。")
+            return "warn", f"版本不匹配 · {str(version)[:24]}"
+        return "ok", "v" + VERSION
+    if key in ("stock", "launcher", "camera", "input", "driver", "bridge"):
+        files = {"stock": app / "controller-utils", "launcher": BASE / "controller-utils",
+                 "camera": app / "optical/frame_camera_hook.so", "input": app / "optical/frame_input_hook.so",
+                 "driver": BASE / "native-driver/bin/linuxarm64/driver_controllerutils_native.so",
+                 "bridge": app / "controller-utils-pc-puck"}
+        path = files[key]
+        if not arm_binary(path, key in ("stock", "launcher", "bridge")):
+            return "warn", "文件不完整或权限异常"
+        if key == "bridge":
+            if stage is not None:
+                expected = hashlib.sha256((stage / "controller-utils-pc-puck-arm64").read_bytes()).hexdigest()
+            if not expected or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+                return "warn", "需重新部署"
+        return "ok", "已安装"
+    if key == "runtime":
+        path = app / "optical/frame_camera_runtime.py"
+        data = path.read_bytes()
+        if not data.strip():
+            return "warn", "脚本为空"
+        compile(data, str(path), "exec")
+        return "ok", "已安装"
+    if key == "calibration":
+        data = json.loads((BASE / "app-data/camera-calibration.json").read_bytes())
+        if not isinstance(data, dict) or not data.get("rig") or not data.get("device"):
+            return "warn", "校准数据不完整"
+        return "ok", "已配置"
+    if key in ("cam_config", "input_config"):
+        units = BASE.parent / "systemd/user"
+        data = BASE / "app-data"
+        checks = ([(units / "steamvr.service.d/90-controller-utils-camera.conf", "camera-hook.env"),
+                   (units / "controller-utils-camera-environment.service", "frame_camera_environment.py"),
+                   (app / "frame_camera_environment.py", "LD_PRELOAD"),
+                   (data / "camera-hook.env", "frame_camera_hook.so")] if key == "cam_config" else
+                  [(units / "steam.service.d/90-controller-utils-input.conf", "input-hook.env"),
+                   (data / "input-hook.env", "frame_input_hook.so")])
+        existing = sum(path.is_file() for path, _ in checks)
+        if not existing:
+            return "missing", "未安装"
+        if existing != len(checks) or any(token not in path.read_text() for path, token in checks):
+            return "warn", "配置不完整"
+        return "ok", "已配置"
+    if key in ("udev", "keep", "desktop"):
+        path, token = {
+            "udev": (Path("/etc/udev/rules.d/70-controller-utils.rules"), "28DE"),
+            "keep": (Path("/etc/atomic-update.conf.d/controller-utils-frame.conf"), "controller-utils"),
+            "desktop": (BASE.parent / "applications/org.controllerutils.frame.desktop", "controller-utils"),
+        }[key]
+        return ("ok", "已安装") if token in path.read_text() else ("warn", "内容异常")
+    if key in ("uhid", "uinput"):
+        name, flags = next(d for d in DEVICES if Path(d[0]).name == key)
+        try:
+            os.close(os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW))
+        except PermissionError:
+            return "missing", "未授权"
+        except FileNotFoundError:
+            return "missing", "设备不存在"
+        receipt = STATE / (key + ".json")
+        if receipt.is_file():
+            saved = json.loads(receipt.read_bytes())
+            if saved["device"] == device_stamp(Path(name)) and not saved.get("after"):
+                return "warn", "授权中断 · 请重启头显"
+        return "ok", "可用"
+    if key == "service":
+        result = subprocess.run(["systemctl", "--user", "is-active", "frame-puck-live.service"],
+                                capture_output=True, text=True, timeout=5)
+        state = result.stdout.strip()
+        if state == "active" and not result.returncode:
+            return "ok", "运行中"
+        if state in ("inactive", "unknown"):
+            return "idle", "未运行"
+        return "warn", "启动失败" if state == "failed" else "状态异常"
+    if key == "control":
+        import socket
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+            peer.settimeout(1)
+            try:
+                peer.connect(f"\0frame-puck-control-v1-{os.getuid()}")
+            except ConnectionRefusedError:
+                return "idle", "未连接"
+            peer.sendall(b"status")
+            if peer.recv(96).startswith((b"ok ", b"inactive ")):
+                return "ok", "可用"
+        return "warn", "响应异常"
+    if key == "sessions":
+        # Exclude the current SSH staging area and the actual running service's workspace.
+        active = set()
+        if stage is not None:
+            active.add(stage)
+        if stage is None and STATE.is_dir() and any(STATE.glob("session.*")):
+            result = subprocess.run(["systemctl", "--user", "show", "frame-puck-live.service",
+                                     "-p", "MainPID", "--value"], text=True, capture_output=True, timeout=5)
+            pid = result.stdout.strip()
+            if pid.isdigit() and int(pid) > 1:
+                for entry in (Path("/proc") / pid / "environ").read_bytes().split(b"\0"):
+                    if entry.startswith(b"FRAME_PUCK_CAMERA_RUNTIME="):
+                        active.add(Path(os.fsdecode(entry.split(b"=", 1)[1])).parent)
+        stale = sum(1 for p in STATE.glob("session.*") if p not in active)
+        stale += sum(1 for _ in app.glob(".controller-utils-pc-puck.*"))
+        return ("warn", f"{stale} 项残留") if stale else ("ok", "无残留")
+    raise ValueError("未知的检查项")
+
+
+def scan_items(keys=None, stage=None, expected=None):
+    report = {}
+    for key in keys or SF_LABELS:
+        try:
+            report[key] = probe_item(key, stage, expected)
+        except FileNotFoundError:
+            report[key] = ("missing", "未安装" if key != "calibration" else "缺少校准")
+        except (KeyError, ValueError, TypeError, SyntaxError):
+            report[key] = ("warn", "数据损坏")
+        except (OSError, subprocess.SubprocessError) as error:
+            report[key] = ("warn", "检测失败")
+            print(f"{SF_LABELS[key]}  {error}")
+    return report
+
+
+def publish_items(items):
+    print("SF_ITEMS " + json.dumps(items, ensure_ascii=False), flush=True)
+
+
+def stage_path():
+    return Path(__file__).resolve().parent if "__file__" in globals() else None
+
+
+def inspect_app(items=None):
+    items = items or scan_items(APP_ROWS)
+    if items["version"][0] == "warn":
+        print("Controller Utils 版本信息损坏或不兼容，已保留原版。")
         return "blocked"
-    required = (app / "optical/frame_camera_runtime.py", app / "optical/frame_camera_hook.so",
-                app / "optical/frame_input_hook.so", BASE / "app-data/camera-calibration.json")
-    missing = [path.name for path in required if not path.is_file()]
-    if not os.access(app / "controller-utils", os.X_OK) or missing:
-        print("需要安装或修复 Controller Utils v0.4.2。" +
-              ("缺少 " + "、".join(missing) if missing else "主程序不可执行。"))
+    app = BASE / "app"
+    if items["version"][0] == "missing" and app.exists() and any(app.iterdir()):
+        print("原版目录不完整且无版本信息，请先核对安装目录。")
+        return "blocked"
+    failed = [SF_LABELS[k] for k in APP_ROWS if items[k][0] != "ok"]
+    if failed:
+        print("需要安装或修复 Controller Utils v0.4.2。" + "、".join(failed))
         return "install"
-    print("通过  Controller Utils v0.4.2、相机组件和校准文件")
+    print("通过  Controller Utils v0.4.2、相机组件、驱动和校准文件")
     return "ready"
 
 
+def device_repairs(items):
+    return [name for name, _ in DEVICES if items[Path(name).name][0] == "missing"]
+
+
 def inspect_devices():
-    repairs = []
-    for name, flags in DEVICES:
-        try:
-            os.close(os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW))
-            print(f"通过  {name} 可打开")
-        except FileNotFoundError:
-            print(f"缺少  {name}，需要加载对应的内核模块。")
-            repairs.append(name)
-        except PermissionError:
-            print(f"待授权  当前用户无法打开 {name}")
-            repairs.append(name)
-    return repairs
+    return device_repairs(scan_items(["uhid", "uinput"]))
 
 
 def inspect():
-    if platform.machine() != "aarch64" or os.geteuid() == 0:
-        raise RuntimeError("请以普通用户连接 ARM64 Steam Frame。")
-    subprocess.run(["systemctl", "--user", "show-environment"], stdout=subprocess.DEVNULL,
-                   check=True, timeout=8)
-    print("通过  ARM64 系统与用户服务管理器")
-    plan = inspect_app()
-    devices = inspect_devices()
+    print("正在检查 Steam Frame…")
+    items = scan_items(stage=stage_path())
+    publish_items(items)
+    if any(items[k][0] != "ok" for k in ("host", "manager")):
+        raise RuntimeError("无法确认头显系统或用户服务，请检查登录目标和用户名。")
+    plan = inspect_app(items)
+    if any(items[key][0] == "warn" for key in ("uhid", "uinput")):
+        print("设备或权限记录异常，请核对后重新检查。")
+        return "blocked", []
+    devices = device_repairs(items)
     if plan == "ready" and devices:
         plan = "access"
     return plan, devices
@@ -241,7 +397,7 @@ def restore_devices():
         if current == saved["before"]:
             receipt.unlink()
             continue
-        if current != saved["after"]:
+        if current != saved.get("after"):
             raise RuntimeError(f"{name} 权限在授权后有其他变更，请重启头显以释放临时权限。")
         if not authorized:
             authorize()
@@ -276,9 +432,11 @@ def repair_devices(devices):
         before = acl(path)
         stamp = device_stamp(path)
         access = "rw" if name == "/dev/uhid" else "w"
+        receipt = STATE / (path.name + ".json")
+        write_receipt(receipt, {"device": stamp, "before": before, "after": None})
         subprocess.run(["sudo", "-n", "setfacl", "-m", f"u:{os.getuid()}:{access}", name],
                        check=True, timeout=15)
-        write_receipt(STATE / (path.name + ".json"),
+        write_receipt(receipt,
                       {"device": stamp, "before": before, "after": acl(path)})
         print(f"完成  已为当前用户设置 {name} 临时权限")
 
@@ -330,7 +488,10 @@ def clean_bridge():
             for path in files:
                 path.unlink()
             directory.rmdir()
-    print("完成  已清理头显桥接程序和残留会话。")
+    if probe_item("sessions", stage)[0] != "ok":
+        print("保留  仍有无法确认来源的会话或临时文件，请查看会话文件状态。")
+    else:
+        print("完成  已清理头显桥接程序和残留会话。")
 
 
 def clean_frame(options):
@@ -357,13 +518,19 @@ def clean_frame(options):
 
 def main():
     while True:
-        print("正在检查 Steam Frame…")
         plan, devices = inspect()
         if plan == "ready":
             print("通过  头显环境可用，正在启动追踪服务。")
             return
-        print("SF_WAIT " + plan, flush=True)
-        command = sys.stdin.buffer.readline()
+        while True:
+            print("SF_WAIT " + plan, flush=True)
+            command = sys.stdin.buffer.readline()
+            if not command.startswith(b"audit_"):
+                break
+            key = command[6:].strip().decode("ascii")
+            if key not in SF_LABELS:
+                raise ValueError("未知检查项")
+            publish_items(scan_items([key], stage_path()))
         if not command:
             sys.exit(1)
         if command == b"skip\n" and plan == "access":
@@ -386,11 +553,20 @@ def main():
 
 if __name__ == "__main__":
     try:
-        if sys.argv[1:] == ["handoff"]:
+        if sys.argv[1:2] == ["audit"]:
+            key = sys.argv[2]
+            if key != "all" and key not in SF_LABELS:
+                raise ValueError("未知检查项")
+            publish_items(scan_items(None if key == "all" else [key], stage_path(),
+                                     sys.argv[3] if len(sys.argv) > 3 else None))
+        elif sys.argv[1:] == ["handoff"]:
             if handoff_background():
                 print("resume")
         elif sys.argv[1:2] == ["cleanup"]:
-            clean_frame(sys.argv[2:])
+            try:
+                clean_frame(sys.argv[2:])
+            finally:
+                publish_items(scan_items(stage=stage_path()))
         else:
             main()
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError, tarfile.TarError) as error:

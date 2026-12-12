@@ -3,6 +3,7 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.UI.Xaml.h>
+#include <winrt/Windows.UI.Xaml.Automation.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Markup.h>
@@ -66,8 +67,44 @@ struct ControlPanel {
         return box.IsEnabled() && value && value.Value();
     }
 
-    void enqueue(hstring const& name) {
+    void components(bool pc, JsonArray const& values, bool enabled) {
+        auto rows = find<StackPanel>(pc ? L"pcRows" : L"sfRows").Children();
+        for (uint32_t i = 0; i < values.Size(); ++i) {
+            auto item = values.GetObjectAt(i);
+            if (rows.Size() == i) {
+                auto layout = root.Resources().Lookup(box_value(L"ComponentRow")).as<DataTemplate>();
+                auto row = layout.LoadContent().as<Grid>();
+                auto title = item.GetNamedString(L"title");
+                row.Children().GetAt(1).as<TextBlock>().Text(title);
+                auto button = row.Children().GetAt(3).as<Button>();
+                auto hint = L"单独检测 " + title;
+                Automation::AutomationProperties::SetName(button, hint);
+                ToolTipService::SetToolTip(button, box_value(hint));
+                auto id = item.GetNamedString(L"id");
+                button.Click([this, pc, id](auto&&, auto&&) { enqueue(pc ? L"pc_check" : L"sf_check", id); });
+                rows.Append(row);
+            }
+            auto cells = rows.GetAt(i).as<Grid>().Children();
+            auto state = item.GetNamedString(L"state");
+            auto detail = item.GetNamedString(L"detail");
+            auto status = cells.GetAt(2).as<TextBlock>();
+            if (status.Text() != detail || !status.Tag() || unbox_value<hstring>(status.Tag()) != state) {
+                Windows::UI::Color color = state == L"ok" ? Windows::UI::Color{255,100,221,155} :
+                    state == L"missing" ? Windows::UI::Color{255,255,116,121} :
+                    state == L"warn" ? Windows::UI::Color{255,251,191,104} : Windows::UI::Color{255,158,175,196};
+                auto brush = Media::SolidColorBrush(color);
+                cells.GetAt(0).as<Shapes::Ellipse>().Fill(brush);
+                status.Foreground(brush);
+                status.Text(detail);
+                status.Tag(box_value(state));
+            }
+            cells.GetAt(3).as<Button>().IsEnabled(enabled);
+        }
+    }
+
+    void enqueue(hstring const& name, hstring const& item = {}) {
         JsonObject request;
+        if (!item.empty()) request.SetNamedValue(L"item", JsonValue::CreateStringValue(item));
         if (name == L"clear_pc" || name == L"cleanup") {
             choosingPC = name == L"clear_pc";
             show(L"pcOptions", choosingPC);
@@ -81,7 +118,7 @@ struct ControlPanel {
                 if ((i < 4) == choosingPC && selected(choices[i]))
                     request.SetNamedValue(choices[i], JsonValue::CreateBooleanValue(true));
         }
-        if ((name == L"connect" || name == L"pc_configure" || name == L"cleanup" || name == L"clear_pc")
+        if ((name == L"connect" || name == L"pc_configure" || name == L"cleanup" || name == L"clear_pc" || name == L"sf_check")
             && phase == L"offline") {
             auto index = find<ComboBox>(L"method").SelectedIndex();
             if (index < 0) return;
@@ -125,7 +162,7 @@ struct ControlPanel {
         find<Button>(L"configurePage").Click([this](auto&&, auto&&){ page(true); });
         for (auto name : {L"connect", L"configure", L"skip", L"check", L"route_pc", L"route_frame",
                           L"tracking", L"acquire", L"recenter", L"brightness_down", L"brightness_up",
-                          L"steam", L"pc_configure", L"pc_check", L"install_ssh", L"clear_pc",
+                          L"steam", L"pc_configure", L"pc_check", L"sf_check", L"install_ssh", L"clear_pc",
                           L"cleanup", L"confirm", L"cancel", L"dismiss", L"go_frame", L"smoothing_down", L"smoothing_up"}) {
             find<Button>(name).Click([this,name](auto&&, auto&&){
                 if (!initialized) return;
@@ -149,7 +186,14 @@ struct ControlPanel {
             find<ComboBox>(L"mode").Items().Append(box_value(hstring(item)));
         for (auto item : {L"通用手柄（Steam Input）", L"原生 Steam Controller"})
             find<ComboBox>(L"device").Items().Append(box_value(hstring(item)));
-        find<ComboBox>(L"method").SelectionChanged([this](auto&&,auto&&){ methodFields(); });
+        find<ComboBox>(L"method").SelectionChanged([this](auto&&,auto&&){
+            methodFields();
+            if (!updating && initialized) enqueue(L"form_changed");
+        });
+        for (auto field : {L"profile", L"address", L"user", L"target"})
+            find<TextBox>(field).TextChanged([this](auto&&,auto&&){
+                if (!updating && initialized && phase == L"offline") enqueue(L"form_changed");
+            });
         find<ComboBox>(L"mode").SelectionChanged([this](auto&&,auto&&){
             int index = find<ComboBox>(L"mode").SelectedIndex();
             if (!updating && index >= 0) enqueue(modes[index]);
@@ -199,7 +243,12 @@ struct ControlPanel {
         if (newBlocker) find<Button>(L"dismiss").Focus(FocusState::Programmatic);
         text(L"warning", confirm);
         text(L"pcPuck", state.GetNamedString(L"sc"));
-        text(L"pcStatus", state.GetNamedString(L"pcStatus"));
+        bool canAudit = state.GetNamedBoolean(L"canAudit");
+        components(true, state.GetNamedArray(L"pcItems"), !state.GetNamedBoolean(L"pcBusy"));
+        components(false, state.GetNamedArray(L"sfItems"), canAudit);
+        auto checked = state.GetNamedString(L"sfChecked");
+        text(L"sfChecked", checked.empty() ? hstring(L"只读检测不会安装组件或启动桥接。") : L"最近检查  " + checked);
+        find<Button>(L"sf_check").IsEnabled(canAudit);
         text(L"pcResult", state.GetNamedString(L"pcResult"));
         find<Button>(L"pc_check").IsEnabled(!state.GetNamedBoolean(L"pcBusy"));
         show(L"install_ssh", state.GetNamedBoolean(L"sshMissing"));

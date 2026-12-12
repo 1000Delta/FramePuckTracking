@@ -38,7 +38,11 @@ def saved_shortcut():
             return item["id"]
     except (OSError, ValueError, TypeError, KeyError):
         pass
-    # Prefer the real ID assigned by the signed-in Steam client, even if this
+    return library_shortcut()
+
+
+def library_shortcut():
+    # Read the real ID assigned by the signed-in Steam client, even if this
     # shortcut hasn't run yet. Steam owns this file; the bridge only reads it.
     import winreg
     from windows_hid import steam_sdl
