@@ -2,6 +2,9 @@ import socket
 import threading
 import time
 import unittest
+from unittest.mock import Mock
+
+from desktop_backend import ControllerWorker
 
 from bridge import (
     ControllerSession,
@@ -48,6 +51,36 @@ class FakePuck:
 
 
 class BridgeTests(unittest.TestCase):
+    def test_tracking_stream_shows_native_press_and_release_then_neutralizes_on_pc(self):
+        worker = ControllerWorker(None)
+        native = Mock(slot=b"puck")
+        native.ready.is_set.return_value = native.is_alive.return_value = True
+        native.cancel.is_set.return_value = False
+        pressed = FakePuck().read(0)
+        released = pressed[:2] + bytes(28) + pressed[30:]
+        samples = iter([(None, pressed), (native, pressed), (native, released), (None, pressed)])
+        device = FakePuck()
+        remaining = 4
+
+        def read(_):
+            nonlocal remaining
+            remaining -= 1
+            worker.native_overlay, data = next(samples)
+            return data
+
+        device.read = read
+        with socket.create_server(("127.0.0.1", 0)) as listener, \
+                socket.create_connection(listener.getsockname()) as client:
+            connection, _ = listener.accept()
+            with connection:
+                wire = FramedSocket(client)
+                wire.send(b"H", MAGIC)
+                serve_controller(connection, lambda: device, keep_running=lambda: remaining > 0,
+                                 routed_report=lambda data: worker.tracking_report(data, b"puck"))
+                self.assertEqual(wire.receive(1), (b"H", MAGIC))
+                for expected in (released, pressed, released, released):
+                    self.assertEqual(wire.receive(1), (b"r", expected[:46]))
+
     def test_padded_windows_reports_keep_the_sensor_clock(self):
         report = FakePuck().read(0)
         self.assertEqual(motion_report(report + bytes(10)), report)

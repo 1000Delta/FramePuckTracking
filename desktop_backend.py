@@ -49,6 +49,7 @@ class ControllerWorker(threading.Thread):
         self.sample_time = 0.
         self.forward_slot = None
         self.input_receiver = None
+        self.native_overlay = None
         self.a_down = False
         self.a_pressed_at = 0.
         self.port = None
@@ -72,6 +73,32 @@ class ControllerWorker(threading.Thread):
         except OSError as error:
             self.publish("sc", str(error))
 
+    def tracking_report(self, report, active_path):
+        self.sample_slot = active_path
+        self.sample_time = time.monotonic()
+        down = bool(report[2] & 1)
+        if down and not self.a_down:
+            self.a_pressed_at = self.sample_time
+        self.a_down = down
+
+        # Controller Utils draws the model from this stream. In native mode
+        # Steam gets game input separately via UHID, without an XInput lease.
+        native = self.native_overlay
+        if native is not None:
+            if (native.slot and native.slot == active_path and native.ready.is_set()
+                    and not native.cancel.is_set() and native.is_alive()):
+                return report[:46]  # controls, sensor clock and IMU
+            return None
+        receiver = self.input_receiver
+        if receiver and self.forward_slot == active_path:
+            try:
+                sample = receiver.sample()
+            except ValueError:  # Desktop closed the mapping during a handoff.
+                return None
+            if sample is not None:
+                return map_gamepad(report, sample)
+        return None
+
     def manage(self, api, listener):
         next_probe = 0
         active_path = None
@@ -79,23 +106,6 @@ class ControllerWorker(threading.Thread):
             nonlocal active_path
             active_path = pick_collection(api, None)
             return Puck(api, active_path)
-
-        def routed_report(report):
-            self.sample_slot = active_path
-            self.sample_time = time.monotonic()
-            down = bool(report[2] & 1)
-            if down and not self.a_down:
-                self.a_pressed_at = self.sample_time
-            self.a_down = down
-            receiver = self.input_receiver
-            if receiver and self.forward_slot == active_path:
-                try:
-                    sample = receiver.sample()
-                except ValueError:  # Desktop closed the mapping during a handoff.
-                    return None
-                if sample is not None:
-                    return map_gamepad(report, sample)
-            return None
 
         while not self.stop_requested.is_set():
             mode = self.mode
@@ -130,7 +140,7 @@ class ControllerWorker(threading.Thread):
                                      lambda: self.mode == "auto" and not self.stop_requested.is_set(),
                                      lambda: self.publish("sc", "已连接  ·  Frame 正在读取手柄数据"),
                                      lambda v: self.publish("sc", f"Frame 控制中  ·  红外回读 {v}%"),
-                                     routed_report)
+                                     lambda report: self.tracking_report(report, active_path))
                 next_probe = 0
             except (OSError, EOFError, ValueError) as error:
                 self.publish("sc", str(error))

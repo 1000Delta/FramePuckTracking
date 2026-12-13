@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import frame_pairing as pairing
 from desktop import NATIVE, Window
+from desktop_backend import ControllerWorker
 from input_route import GAMEPAD, InputLease, SAMPLE, SIZE, map_gamepad, shortcut_in_library
 
 
@@ -20,6 +21,7 @@ class PairRouteTests(unittest.TestCase):
         window.native = window.lease = None
         window.mode = "auto"
         window.input_method = NATIVE
+        window.worker = ControllerWorker(None)
         window.worker.sample_time = 0
         window.stop_route.side_effect = lambda: Window.stop_route(window)
         with patch("desktop.NativeRoute") as receiver, patch("desktop.InputLease") as generic:
@@ -32,14 +34,36 @@ class PairRouteTests(unittest.TestCase):
             native.ready.is_set.return_value = True
             Window.sync_route(window)
             window.link.commands.put.assert_called_once_with("route_native_active")
+            self.assertIsNone(window.worker.native_overlay)
+            window.route, window.route_ack = "native_frame", None
+            Window.sync_route(window)
+            self.assertIs(window.worker.native_overlay, native)
+            self.assertIsNone(window.worker.input_receiver)
             window.route, window.route_ack = "returning", None
             Window.sync_route(window)
+            self.assertIsNone(window.worker.native_overlay)
             native.cancel.set.assert_called_once()
             self.assertIsNone(window.route_ack)
             native.is_alive.return_value = False
             Window.sync_route(window)
             window.link.commands.put.assert_called_with("route_restored")
             generic.assert_not_called()
+
+    def test_native_overlay_requires_live_matching_slot_and_never_maps_xinput(self):
+        worker = ControllerWorker(None)
+        native = worker.native_overlay = Mock(slot=b"slot1")
+        native.ready.is_set.return_value = True
+        native.cancel.is_set.return_value = False
+        native.is_alive.return_value = True
+        for kind, size in ((0x42, 54), (0x45, 46), (0x47, 46)):
+            report = bytes([kind]) + bytes(range(1, size))
+            self.assertEqual(worker.tracking_report(report, b"slot1"), report[:46])
+            self.assertIsNone(worker.tracking_report(report, b"slot2"))
+        for signal, invalid in ((native.ready.is_set, False), (native.cancel.is_set, True),
+                                (native.is_alive, False)):
+            signal.return_value = invalid
+            self.assertIsNone(worker.tracking_report(report, b"slot1"))
+            signal.return_value = not invalid
 
     def test_quiet_receiver_keeps_frame_selected_until_heartbeat_expires(self):
         window = Mock()

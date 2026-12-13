@@ -105,8 +105,9 @@ class NativeRoute(threading.Thread):
     def run(self):
         try:
             with SdlHid(steam_sdl()) as api:
-                path = self.slot or pick_collection(api, None)
-                with Puck(api, path) as device:
+                # Tracking may start after the native relay chose its own slot.
+                self.slot = self.slot or pick_collection(api, None)
+                with Puck(api, self.slot) as device:
                     descriptor = ctypes.create_string_buffer(4096)
                     read = api.bind("SDL_hid_get_report_descriptor", ctypes.c_int,
                                     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)

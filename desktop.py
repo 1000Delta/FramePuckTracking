@@ -495,6 +495,7 @@ class Window:
 
 
     def stop_route(self):
+        self.worker.native_overlay = None
         if self.native:
             self.native.cancel.set()
             if not self.native.is_alive():
@@ -551,11 +552,13 @@ class Window:
                 self.link.commands.put(self.route_ack)
         elif state == "native_frame":
             if not self.native or not self.native.is_alive():
+                self.worker.native_overlay = None
                 if self.route_ack != "route_pc":
                     self.feedback = (self.native.error if self.native else None) or "原生手柄已断开。"
                     self.route_ack = "route_pc"
                     self.link.commands.put("route_pc")
             elif self.route_ack != "route_pc":
+                self.worker.native_overlay = self.native
                 self.feedback = "Frame 正在接收原生 HID 输入。返回 PC 后可更换手柄类型。"
         elif state == "frame":
             if self.lease and not self.lease.error and self.lease.receiver_alive():
