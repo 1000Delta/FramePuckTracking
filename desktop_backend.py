@@ -379,6 +379,7 @@ if systemctl --user is-active --quiet "$unit"; then
         *) echo "追踪服务已启动，但 Controller Utils 控制接口无响应。请退出旧版 Controller Utils 后重连。" >&2; exit 1 ;;
     esac
     python3 -IBu "$stage/setup_frame.py" audit all
+    python3 -IBu "$stage/setup_frame.py" identity
     echo "FRAME_PUCK_READY $stage"
     while systemctl --user is-active --quiet "$unit"; do
         if read -r -t 2 seq action; then
@@ -436,6 +437,7 @@ class FrameConnection(threading.Thread):
         self.commands = queue.Queue()
         self.setup_actions = queue.Queue()
         self.native_context = None
+        self.headset_id = None
 
     def run(self):
         process = None
@@ -535,6 +537,9 @@ class FrameConnection(threading.Thread):
                         phase = "starting"
                         deadline = time.monotonic() + 45
                         self.events.put(("setup", phase))
+                    elif line.startswith("SF_ID ") and phase == "starting":
+                        if re.fullmatch(r"SF_ID [0-9a-f]{64}", line):
+                            self.headset_id = line[6:]
                     elif line.startswith("FRAME_PUCK_READY ") and phase == "starting":
                         remote_script = line.split(" ", 1)[1] + "/native_hid.py"
                         self.native_context = (transport, env, helper_dir, remote_script)

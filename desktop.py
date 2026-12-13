@@ -12,6 +12,7 @@ from frame_pairing import identity_choices
 from frame.setup_frame import SF_LABELS
 from input_route import InputLease, receiver, shortcut_id
 from native_route import NativeRoute
+from vr_link import VRLink
 import pc_setup
 
 
@@ -85,6 +86,8 @@ class Window:
         self.settings = "连接头显后可用"
         self.feedback = ""
         self.route_message = ""
+        self.vr_link = None
+        self.vr_note = ""
         self.setup_status = "连接头显后自动检查组件和设备权限。"
         self.log = []
         self.open_setup = False
@@ -360,6 +363,7 @@ class Window:
                             and (not self.pc_busy or self.link is not None),
                     settings=self.settings, feedback=self.feedback, route=self.route_message or "当前：PC",
                     focusAvailable=self.route == "native_frame" and self.native is not None,
+                    vrAuto=self.vr_link is not None, vrNote=self.vr_link.status if self.vr_link else self.vr_note,
                     focusActive=self.native is not None and self.lease is not None,
                     route_pc=can_route and self.route not in ("pc", "returning"),
                     route_frame=can_route and self.mode == "auto" and not locked and self.lease is None,
@@ -439,6 +443,17 @@ class Window:
                     self.setup_status = "请使用自动配对方式撤销本应用的专用授权。"
                     return
                 self.toggle(action, request.get("choices"))
+        elif action == "vr_auto":
+            self.vr_note = ""
+            if self.vr_link:
+                self.vr_link = None
+            elif self.phase == "ready" and self.link and self.link.headset_id:
+                try:
+                    self.vr_link = VRLink(self.link.headset_id)
+                except OSError:
+                    self.vr_note = "未找到本机 Steam，未启用自动切换。"
+            else:
+                self.vr_note = "请连接头显并确认设备校准信息可用。"
         elif action == "focus_receiver" and self.route == "native_frame" and self.native:
             self.focus_note = ""
             if self.lease:
@@ -461,6 +476,8 @@ class Window:
             self.save_input_method()
         elif action in ("tracking", "recenter", "acquire", "route_pc", "route_frame",
                         "brightness_up", "brightness_down", "smoothing_up", "smoothing_down"):
+            if self.vr_link and action in ("route_pc", "route_frame"):
+                self.vr_link.manual()
             self.send_control(action)
 
     def send_control(self, command):
@@ -709,6 +726,8 @@ class Window:
                 self.setup_state("offline")
                 self.link = None
                 self.route = self.route_ack = None
+                self.vr_link = None
+                self.vr_note = ""
                 self.route_message = ""
                 self.stop_route()
                 self.control_state = None
@@ -733,6 +752,12 @@ class Window:
             self.reconnect = False
             self.toggle()
         self.sync_route()
+        if self.vr_link and self.link and not self.link.cancel.is_set() and not self.closing:
+            self.vr_link.poll(time.monotonic())
+            command = self.vr_link.command(self.route, self.control_busy or not self.control_state,
+                                           self.input_method)
+            if command and self.mode == "auto":
+                self.send_control(command)
 
     def close(self):
         self.closing = True

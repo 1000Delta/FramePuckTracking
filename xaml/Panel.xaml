@@ -155,6 +155,8 @@
                             <Button x:Name="route_pc"><StackPanel Orientation="Horizontal" Spacing="9"><FontIcon Glyph="&#xE7F4;" FontSize="17"/><TextBlock Text="发往 PC"/></StackPanel></Button>
                             <Button x:Name="route_frame" Grid.Column="1"><StackPanel Orientation="Horizontal" Spacing="9"><FontIcon Glyph="&#xF119;" FontSize="17"/><TextBlock Text="发往 Frame"/></StackPanel></Button>
                         </Grid>
+                        <Button x:Name="vr_auto" Content="开启 SteamVR 串流自动切换"/>
+                        <TextBlock x:Name="vrNote" Style="{StaticResource Note}" Visibility="Collapsed"/>
                         <Button x:Name="focus_receiver" Content="启动 Steam 前台接收器（实验）" Visibility="Collapsed"/>
                         <TextBlock x:Name="feedback" Style="{StaticResource Note}" IsTextSelectionEnabled="True" Visibility="Collapsed"/>
                     </StackPanel>

@@ -562,6 +562,14 @@ if __name__ == "__main__":
         elif sys.argv[1:] == ["handoff"]:
             if handoff_background():
                 print("resume")
+        elif sys.argv[1:] == ["identity"]:
+            try:
+                data = json.loads((BASE / "app-data/camera-calibration.json").read_bytes())
+                serial = data["device"]["device_serial_number"]
+                if isinstance(serial, str) and serial:
+                    print("SF_ID " + hashlib.sha256(serial.encode()).hexdigest())
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
         elif sys.argv[1:2] == ["cleanup"]:
             try:
                 clean_frame(sys.argv[2:])

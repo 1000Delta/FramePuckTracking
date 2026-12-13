@@ -214,7 +214,7 @@ struct ControlPanel {
         find<ComboBox>(L"identity").SelectionChanged([this](auto&&,auto&&){
             if (!updating && initialized) enqueue(L"form_changed");
         });
-        for (auto name : {L"connect", L"configure", L"skip", L"check", L"route_pc", L"route_frame", L"focus_receiver",
+        for (auto name : {L"connect", L"configure", L"skip", L"check", L"route_pc", L"route_frame", L"focus_receiver", L"vr_auto",
                           L"tracking", L"acquire", L"recenter", L"brightness_down", L"brightness_up",
                           L"steam", L"pc_configure", L"pc_check", L"sf_check", L"install_ssh", L"clear_pc", L"save_identity",
                           L"cleanup", L"confirm", L"cancel", L"dismiss", L"go_frame", L"smoothing_down", L"smoothing_up"}) {
@@ -284,6 +284,10 @@ struct ControlPanel {
             return;
         }
         show(L"focus_receiver", state.GetNamedBoolean(L"focusAvailable"));
+        label(L"vr_auto", state.GetNamedBoolean(L"vrAuto") ? L"关闭 SteamVR 串流自动切换" : L"开启 SteamVR 串流自动切换");
+        find<Button>(L"vr_auto").IsEnabled(state.GetNamedString(L"phase") == L"ready");
+        text(L"vrNote", state.GetNamedString(L"vrNote"));
+        show(L"vrNote", !state.GetNamedString(L"vrNote").empty());
         label(L"focus_receiver", state.GetNamedBoolean(L"focusActive") ? L"关闭 Steam 前台接收器" : L"启动 Steam 前台接收器（实验）");
         auto confirm = state.GetNamedString(L"confirm");
         auto step = state.GetNamedString(L"cleanupStep");
