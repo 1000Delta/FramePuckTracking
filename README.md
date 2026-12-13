@@ -15,7 +15,8 @@
 
 ## 切换游戏输入
 
-默认由 PC 接收输入。串流时建议选择 **原生 Steam Controller**，点击「发往 Frame」。要切回来，点击「发往 PC」。头显中的 Controller Utils 面板也能切换。
+- **在这台 PC 上玩，或把这台 PC 的游戏串流到 Frame**，保持默认的「发往 PC」。游戏直接读取手柄，头显模型仍显示按键和摇杆动作。
+- **在 Frame 上运行游戏**，选择「原生 Steam Controller」并点击「发往 Frame」。也可从头显里的 Controller Utils 面板切换。
 
 如果触摸板仍在操作 PC 桌面，可启用[可选的 Steam 前台接收器](doc/input-routing.md#原生模式的输入链路)。切走焦点后，桌面操作可能恢复。
 

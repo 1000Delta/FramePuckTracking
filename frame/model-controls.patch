@@ -1,0 +1,47 @@
+--- a/src/controller/report.h
++++ b/src/controller/report.h
+@@ -3,4 +3,5 @@
+ #include <cstddef>
+ #include <cstdint>
++#include <optional>
+ #include <string>
+ #include <vector>
+@@ -21,3 +22,4 @@
+     ControllerReport report;
+     double received = 0;
++    std::optional<ControllerReport> model_controls{};
+ };
+--- a/src/controller/device.cpp
++++ b/src/controller/device.cpp
+@@ -226,5 +226,5 @@
+     if (closed_)
+         throw std::logic_error("controller is closed");
+-    const auto packet = transport_->receive(timeout);
++    auto packet = transport_->receive(timeout);
+     if (!packet)
+         return {};
+@@ -232,4 +232,15 @@
+     if (packet->empty())
+         throw std::system_error(ENODEV, std::generic_category(), "controller disconnected");
++    // Bit 7 is private to the PC bridge. Keep display-only inputs out of
++    // bindings, keyboard, and gamepad output even during route transitions.
++    if (tracking_only() && ((*packet)[0] & 0x80)) {
++        (*packet)[0] &= 0x7f;
++        auto model = decode_report(*packet);
++        auto motion = model;
++        motion.buttons = 0;
++        motion.triggers = motion.left_stick = motion.right_stick = {};
++        motion.left_pad = motion.right_pad = {};
++        return ControllerInput{motion, received, model};
++    }
+     if ((*packet)[0] != 0x42 && (*packet)[0] != 0x45 && (*packet)[0] != 0x47)
+         return {};
+--- a/src/app/application.cpp
++++ b/src/app/application.cpp
+@@ -47,5 +47,5 @@
+ json::Value controls_message(const ControllerInput &input, double offset) {
+     auto value = message("controls");
+-    const auto &r = input.report;
++    const auto &r = input.model_controls ? *input.model_controls : input.report;
+     json_object_object_add(value.get(), "time", json_object_new_double(input.received + offset));
+     json_object_object_add(value.get(), "buttons", json_object_new_int64(r.buttons));

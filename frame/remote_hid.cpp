@@ -165,8 +165,9 @@ std::optional<std::vector<uint8_t>> RemoteHidTransport::receive(double timeout) 
             connection_error(EPROTO, "unexpected PC Puck bridge input");
         report = std::move(message->payload);
     }
+    const auto id = report.empty() ? 0 : report[0] & 0x7f;
     if ((report.size() != 46 && report.size() != 54) ||
-        (report[0] != 0x42 && report[0] != 0x45 && (report[0] != 0x47 || report.size() != 46)))
+        (id != 0x42 && id != 0x45 && (id != 0x47 || report.size() != 46)))
         connection_error(EPROTO, "invalid PC Puck motion report");
     return report;
 }

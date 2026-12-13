@@ -19,7 +19,7 @@ dashboard="$upstream/src/ui/dashboard.h"
 if grep -Fq '"Check PC input", "Gamepad unavailable"};' "$dashboard"; then
     sed -i 's/"Check PC input", "Gamepad unavailable"};/"Check PC input", "Gamepad unavailable", "Frame (Steam Controller)"};/' "$dashboard"
 fi
-for patch in "$project/frame/controller-utils-v0.4.2.patch" "$project/frame/desktop-control.patch" "$project/frame/input-route.patch" "$project/frame/heading.patch"; do
+for patch in "$project/frame/controller-utils-v0.4.2.patch" "$project/frame/desktop-control.patch" "$project/frame/input-route.patch" "$project/frame/heading.patch" "$project/frame/model-controls.patch"; do
   if ! git -C "$upstream" apply --ignore-space-change --reverse --check "$patch" 2>/dev/null; then
     git -C "$upstream" apply --ignore-space-change --check "$patch"
     git -C "$upstream" apply --ignore-space-change "$patch"

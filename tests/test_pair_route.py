@@ -13,6 +13,25 @@ from input_route import GAMEPAD, InputLease, SAMPLE, SIZE, map_gamepad, shortcut
 
 
 class PairRouteTests(unittest.TestCase):
+    def test_pc_streaming_marks_controls_for_model_only(self):
+        app = Window.__new__(Window)
+        app.worker = ControllerWorker(None)
+        app.link = Mock()
+        app.link.cancel.is_set.return_value = False
+        app.native = app.lease = app.route_ack = None
+        app.closing = False
+        app.route = "pc"
+        app.sync_route()
+        for kind in (0x42, 0x45, 0x47):
+            data = bytes([kind]) + bytes(range(1,46))
+            sample = app.worker.tracking_report(data, b"slot")
+            self.assertEqual(sample, bytes([kind | 128]) + data[1:])
+        app.link.cancel.set()
+        app.link.cancel.is_set.return_value = True
+        app.sync_route()
+        self.assertIsNone(app.worker.tracking_report(data, b"slot"))
+        app.link.commands.put.assert_not_called()
+
     def test_focus_receiver_never_forwards_or_stops_native_route(self):
         app = Window.__new__(Window)
         app.worker = ControllerWorker(None)

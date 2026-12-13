@@ -508,6 +508,7 @@ class Window:
 
 
     def stop_route(self):
+        self.worker.pc_overlay = False
         self.focus_note = ""
         self.worker.native_overlay = None
         if self.native:
@@ -528,6 +529,7 @@ class Window:
             return
         if state not in ("preparing", "frame", "native_frame"):
             self.stop_route()
+        self.worker.pc_overlay = state == "pc" and self.native is None
         now = time.monotonic()
         if self.lease:
             self.lease.heartbeat(self.worker.a_pressed_at)
@@ -598,7 +600,7 @@ class Window:
         elif state == "returning" and not self.native and self.route_ack != "route_restored":
             self.route_ack = "route_restored"
             self.link.commands.put(self.route_ack)
-        label = {None: "", "pc": "当前：PC", "frame": "当前：Frame", "preparing": "等待接收器 · 可按 A 识别",
+        label = {None: "", "pc": "当前：PC · 本地或串流", "frame": "当前：Frame", "preparing": "等待接收器 · 可按 A 识别",
                  "returning": "正在恢复 PC…", "unavailable": "切换失败", "no_gamepad": "头显输入不可用"}
         label["native_frame"] = "当前：Frame · 原生 SC"
         if state == "preparing" and self.input_method == NATIVE:

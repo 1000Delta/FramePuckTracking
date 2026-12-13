@@ -50,6 +50,7 @@ class ControllerWorker(threading.Thread):
         self.forward_slot = None
         self.input_receiver = None
         self.native_overlay = None
+        self.pc_overlay = False
         self.a_down = False
         self.a_pressed_at = 0.
         self.port = None
@@ -90,6 +91,10 @@ class ControllerWorker(threading.Thread):
                 return report[:46]  # controls, sensor clock and IMU
             return None
         receiver = self.input_receiver
+        if self.pc_overlay and receiver is None:
+            # Tag the sample itself so queued PC input stays display-only
+            # even if Frame switches routes before decoding it.
+            return bytes([report[0] | 0x80]) + report[1:46]
         if receiver and self.forward_slot == active_path:
             try:
                 sample = receiver.sample()
