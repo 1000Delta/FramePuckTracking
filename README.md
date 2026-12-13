@@ -6,6 +6,8 @@ Steam Controller (2026) 的 Puck 留在 Windows PC 上，Steam Input 照常从 P
 
 ## Windows 一体版
 
+使用原生 SC 串流时，如果触摸板仍在操作 Windows，可为本 EXE 设置 Steam 库游戏手柄布局，发往 Frame 后点击「启动 Steam 前台接收器（实验）」并保持其在前台。切走后桌面映射可能恢复。该功能不独占 HID，也不会在 Frame 上创建第二台手柄。
+
 双击 `FramePuckTracking.exe`。控制台、配置 PC、配置头显和 Steam Input 接收器采用 Windows 原生 XAML Islands，和本地桥接一起打包为单个 x64 桌面程序。PC 需要 Windows 10 2004 或更新版本和桌面 Steam，头显需要开启开发者模式。若之前手动运行旧版，请先退出旧的 SSH 转发和桥接。
 
 首次启动自动检查本机，打开 **配置 PC** 可复检。缺少 Windows OpenSSH 时，点「安装系统 OpenSSH 客户端」并批准 Windows 管理员提示。程序只添加系统客户端功能，完成后自动复检。无需手动安装 Python、编译器或第三方 SSH。缺少 Steam 时可点「打开 Steam」前往官方下载页。

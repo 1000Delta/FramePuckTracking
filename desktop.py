@@ -92,6 +92,7 @@ class Window:
         self.worker = ControllerWorker(self.events)
         self.link = self.port = self.control_state = None
         self.route = self.route_ack = self.lease = self.native = None
+        self.focus_note = ""
         self.closing = self.control_busy = self.skipped = False
         self.phase = "offline"
         self.reconnect = "--connect" in sys.argv
@@ -358,6 +359,8 @@ class Window:
                     connect=self.port is not None and not self.pending and not (self.link and self.link.cancel.is_set())
                             and (not self.pc_busy or self.link is not None),
                     settings=self.settings, feedback=self.feedback, route=self.route_message or "当前：PC",
+                    focusAvailable=self.route == "native_frame" and self.native is not None,
+                    focusActive=self.native is not None and self.lease is not None,
                     route_pc=can_route and self.route not in ("pc", "returning"),
                     route_frame=can_route and self.mode == "auto" and not locked and self.lease is None,
                     tracking=can, enabled=enabled, align=can and enabled and live and self.mode == "auto",
@@ -436,6 +439,16 @@ class Window:
                     self.setup_status = "请使用自动配对方式撤销本应用的专用授权。"
                     return
                 self.toggle(action, request.get("choices"))
+        elif action == "focus_receiver" and self.route == "native_frame" and self.native:
+            self.focus_note = ""
+            if self.lease:
+                self.lease.close()
+                self.lease = None
+            else:
+                try:
+                    self.lease = InputLease(focus_only=True)
+                except (OSError, ValueError) as error:
+                    self.focus_note = str(error)
         elif action == "disconnect" and self.link:
             self.toggle()
         elif action in ("configure", "check", "skip", "authorize"):
@@ -495,6 +508,7 @@ class Window:
 
 
     def stop_route(self):
+        self.focus_note = ""
         self.worker.native_overlay = None
         if self.native:
             self.native.cancel.set()
@@ -559,7 +573,19 @@ class Window:
                     self.link.commands.put("route_pc")
             elif self.route_ack != "route_pc":
                 self.worker.native_overlay = self.native
-                self.feedback = "Frame 正在接收原生 HID 输入。返回 PC 后可更换手柄类型。"
+                if self.lease:
+                    error = self.lease.error
+                    alive = self.lease.receiver_alive()
+                    if error or (not alive and now - self.lease.started > 60):
+                        self.focus_note = error or "Steam 前台接收器未响应。"
+                        self.lease.close()
+                        self.lease = None
+                    elif alive:
+                        self.focus_note = {1: "前台接收器正在等待 XInput。", 2: "前台接收器已检测到 XInput。"}.get(
+                            self.lease.memory[50], "接收器失焦，PC 可能恢复桌面操作。")
+                    else:
+                        self.focus_note = "正在启动 Steam 前台接收器…"
+                self.feedback = "Frame 正在接收原生 HID 输入。" + self.focus_note
         elif state == "frame":
             if self.lease and not self.lease.error and self.lease.receiver_alive():
                 self.worker.forward_slot = self.lease_slot

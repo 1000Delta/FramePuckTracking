@@ -214,7 +214,7 @@ struct ControlPanel {
         find<ComboBox>(L"identity").SelectionChanged([this](auto&&,auto&&){
             if (!updating && initialized) enqueue(L"form_changed");
         });
-        for (auto name : {L"connect", L"configure", L"skip", L"check", L"route_pc", L"route_frame",
+        for (auto name : {L"connect", L"configure", L"skip", L"check", L"route_pc", L"route_frame", L"focus_receiver",
                           L"tracking", L"acquire", L"recenter", L"brightness_down", L"brightness_up",
                           L"steam", L"pc_configure", L"pc_check", L"sf_check", L"install_ssh", L"clear_pc", L"save_identity",
                           L"cleanup", L"confirm", L"cancel", L"dismiss", L"go_frame", L"smoothing_down", L"smoothing_up"}) {
@@ -266,6 +266,9 @@ struct ControlPanel {
         updating = true;
         if (receiver) {
             text(L"status", state.GetNamedString(L"status"));
+            bool focus = state.GetNamedBoolean(L"focusOnly");
+            text(L"receiverHint", focus ? L"保持前台以使用 Steam 游戏手柄布局。无法阻止其他程序直接读取手柄。" : L"保持此窗口在前台以转发输入。");
+            label(L"back", focus ? L"关闭接收器，保留原生 SC" : L"返回 PC");
             auto picker = find<ComboBox>(L"slot");
             auto slots = state.GetNamedArray(L"choices");
             show(L"slot", slots.Size() > 1);
@@ -280,6 +283,8 @@ struct ControlPanel {
             updating = false;
             return;
         }
+        show(L"focus_receiver", state.GetNamedBoolean(L"focusAvailable"));
+        label(L"focus_receiver", state.GetNamedBoolean(L"focusActive") ? L"关闭 Steam 前台接收器" : L"启动 Steam 前台接收器（实验）");
         auto confirm = state.GetNamedString(L"confirm");
         auto step = state.GetNamedString(L"cleanupStep");
         bool blocked = step == L"blocked", checking = step == L"verify";

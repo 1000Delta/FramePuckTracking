@@ -2,7 +2,7 @@
     <StackPanel Padding="26" Spacing="14">
         <TextBlock Text="Steam Input" FontSize="24" FontWeight="SemiBold" Foreground="#63E1C2"/>
         <TextBlock x:Name="status" TextWrapping="Wrap" Foreground="White"/>
-        <TextBlock Text="保持此窗口在前台以转发输入。" Foreground="#B4C2D4"/>
+        <TextBlock x:Name="receiverHint" TextWrapping="Wrap" Foreground="#B4C2D4"/>
         <ComboBox x:Name="slot" CornerRadius="8" Visibility="Collapsed" HorizontalAlignment="Stretch" AutomationProperties.Name="XInput 槽位"/>
         <Button x:Name="back" CornerRadius="8" Padding="18,9" Content="返回 PC"/>
     </StackPanel>

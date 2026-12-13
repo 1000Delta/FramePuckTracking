@@ -13,6 +13,33 @@ from input_route import GAMEPAD, InputLease, SAMPLE, SIZE, map_gamepad, shortcut
 
 
 class PairRouteTests(unittest.TestCase):
+    def test_focus_receiver_never_forwards_or_stops_native_route(self):
+        app = Window.__new__(Window)
+        app.worker = ControllerWorker(None)
+        app.link = Mock()
+        app.link.cancel.is_set.return_value = False
+        app.pending = app.route_ack = app.lease = None
+        app.native = Mock()
+        app.route = "native_frame"
+        app.closing = False
+        with patch("desktop.InputLease") as factory:
+            lease = factory.return_value
+            lease.error = None
+            lease.memory = bytearray(SIZE)
+            app.dispatch({"action":"focus_receiver"})
+            factory.assert_called_once_with(focus_only=True)
+            for state in (2, 0, 1):
+                lease.memory[50] = state
+                app.sync_route()
+                self.assertIsNone(app.worker.input_receiver)
+                self.assertIs(app.worker.native_overlay, app.native)
+            lease.error = "closed"
+            app.sync_route()
+            lease.close.assert_called_once()
+            lease.sample.assert_not_called()
+            app.link.commands.put.assert_not_called()
+            app.native.cancel.set.assert_not_called()
+
     def test_native_route_uses_only_native_receiver_and_waits_for_shutdown(self):
         window = Mock()
         window.link.cancel.is_set.return_value = False
@@ -21,6 +48,7 @@ class PairRouteTests(unittest.TestCase):
         window.native = window.lease = None
         window.mode = "auto"
         window.input_method = NATIVE
+        window.focus_note = ""
         window.worker = ControllerWorker(None)
         window.worker.sample_time = 0
         window.stop_route.side_effect = lambda: Window.stop_route(window)

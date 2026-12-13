@@ -103,12 +103,13 @@ def map_gamepad(report, sample):
 
 
 class InputLease:
-    def __init__(self):
+    def __init__(self, *, focus_only=False):
         game = saved_shortcut()
         if not game:
             raise OSError("请把本 EXE 添加为非 Steam 游戏，并从 Steam 库启动一次，登记输入接收器。")
         self.memory = mmap.mmap(-1, SIZE, tagname=CHANNEL)
         self.memory[:] = bytes(SIZE)
+        self.memory[49] = int(focus_only)
         self.started = time.monotonic()
         self.stopped = False
         self.ticket = secrets.randbelow(2**32-1)+1
@@ -166,6 +167,7 @@ def receiver(game):
         if not requested():
             ctypes.windll.user32.MessageBoxW(None, "接收器已登记。可以在控制台选择「发往 Frame」。", "Steam Input", 0x40)
             return
+        focus_only = bool(memory[49])
         api = ctypes.WinDLL("XInput1_4")
         user = ctypes.windll.user32
         user.GetForegroundWindow.restype = ctypes.c_void_p
@@ -192,6 +194,15 @@ def receiver(game):
             struct.pack_into("<d", memory, 40, now)
             pid = ctypes.c_ulong()
             user.GetWindowThreadProcessId(user.GetForegroundWindow(), ctypes.byref(pid))
+            if focus_only:
+                foreground = pid.value == os.getpid()
+                pad = foreground and any(api.XInputGetState(i, ctypes.create_string_buffer(16)) == 0
+                                         for i in range(4))
+                memory[50] = 2 if pad else 1 if foreground else 0
+                status = ("前台 · 已检测到 XInput，输入仅由原生 SC 转发。" if pad else
+                          "前台 · 等待 Steam 游戏手柄布局。" if foreground else
+                          "窗口已失焦，PC 可能恢复桌面操作。")
+                return dict(status=status, choices=[], slot=0, focusOnly=True)
             if pid.value != os.getpid():
                 status = "等待接收窗口回到前台…"
                 struct.pack_into("<I", memory, 16, 0)
@@ -234,7 +245,7 @@ def receiver(game):
                 elif now-last_pad > (60 if pads else 15):
                     memory[48] = 3
                     return None
-            return dict(status=status, choices=choices, slot=source)
+            return dict(status=status, choices=choices, slot=source, focusOnly=False)
 
         try:
             run(poll, receiver=True)
